@@ -18,12 +18,6 @@ namespace Ccz4::GradientProjection {
 namespace {
 using Vector3 = std::array<double, 3>;
 
-// Relative tolerance below which a characteristic speed is treated as zero
-// (sonic point) or two speeds of coupled blocks as coincident (loss of strong
-// hyperbolicity). It guards numerical degeneracy only; it is not a physical
-// cutoff.
-constexpr double degeneracy_tolerance = 1.0e-10;
-
 // Offsets of the parts of a normal-subspace vector.
 constexpr size_t z_a = VelocityIndex::a;
 constexpr size_t z_k = VelocityIndex::trace_extrinsic_curvature;
@@ -158,11 +152,6 @@ void check_gamma_driver_parameter(const double f) {
         "characteristic speeds of the CCZ4 target operator, but is "
         << f);
   }
-}
-
-double relative_gap(const double a, const double b) {
-  const double scale = std::max(std::abs(a), std::abs(b));
-  return scale == 0.0 ? 0.0 : std::abs(a - b) / scale;
 }
 }  // namespace
 
@@ -341,56 +330,13 @@ NormalCharacteristics::NormalCharacteristics(
   const std::array<double, 2> longitudinal_speeds{
       {0.5 * v + longitudinal_root, 0.5 * v - longitudinal_root}};
 
-  const auto report = [this, &normal, &light_speeds, &gauge_speeds,
-                       &longitudinal_speeds](const std::string& what) {
-    ERROR(what << "\nlapse = " << lapse_
-               << ", conformal factor = " << conformal_factor_
-               << ", Gamma-driver f = " << f_ << ", normal = (" << normal[0]
-               << ", " << normal[1] << ", " << normal[2]
-               << "), conformal norm of the normal = " << normal_magnitude_
-               << ", shift . normal / norm = " << advection_
-               << "\nIsotropic-frame speeds: light/Theta " << light_speeds[0]
-               << ", " << light_speeds[1] << "; 1+log " << gauge_speeds[0]
-               << ", " << gauge_speeds[1] << "; longitudinal shift "
-               << longitudinal_speeds[0] << ", " << longitudinal_speeds[1]);
-  };
-  for (const double speed : light_speeds) {
-    if (std::abs(speed) <= degeneracy_tolerance * (std::abs(v) + light)) {
-      report(
-          "A light-cone characteristic speed of the CCZ4 target operator "
-          "vanishes (sonic point); the normal matrix is not diagonalizable.");
-    }
-  }
-  for (const double speed : gauge_speeds) {
-    if (std::abs(speed) <= degeneracy_tolerance * (std::abs(v) + gauge)) {
-      report(
-          "A 1+log characteristic speed of the CCZ4 target operator vanishes "
-          "(sonic point); the normal matrix is not diagonalizable.");
-    }
-  }
-  for (const double shift_speed : longitudinal_speeds) {
-    for (const double speed : light_speeds) {
-      if (relative_gap(shift_speed, speed) <= degeneracy_tolerance) {
-        report(
-            "The longitudinal Gamma-driver speed coincides with a light-cone "
-            "speed: the puncture gauge is not strongly hyperbolic here.");
-      }
-    }
-    for (const double speed : gauge_speeds) {
-      if (relative_gap(shift_speed, speed) <= degeneracy_tolerance) {
-        report(
-            "The longitudinal Gamma-driver speed coincides with a 1+log "
-            "speed: the puncture gauge is not strongly hyperbolic here.");
-      }
-    }
-  }
-
   // Decoupling of the longitudinal shift block (see the class documentation):
   // e_gamma = e_b = a1 Theta + a2 psi + a1p P + a2p s and
   // e_beta = c1 Theta + c2 psi + c1p P + c2p s solve the Sylvester equations
   // S E - E B = -C of the shift block S, the (Theta, psi) and (P, s) blocks B
   // and their couplings C into the shift rates. delta_theta and delta_lapse
-  // vanish exactly at the collisions rejected above.
+  // vanish at the respective coupled-block speed collisions. No proximity
+  // cutoff or regularization is applied.
   const double phi_squared = phi * phi;
   const double d_theta = f - 0.75 * square(light);
   const double delta_theta =
@@ -814,8 +760,7 @@ NormalSubspaceVector NormalCharacteristics::isotropic_stationary_coupling(
   // in the unit-normal-normalized variables (all right-hand sides divided by
   // the conformal normal magnitude). The 2x2 blocks are inverted by their
   // adjugates over the determinants, which are the products of the paired
-  // characteristic speeds and are kept away from zero by the constructor's
-  // degeneracy errors; the Gamma-driver blocks divide only by f and c_s.
+  // characteristic speeds; the Gamma-driver blocks divide only by f and c_s.
   const double inv_m = 1.0 / m;
   const double det_light = v * v - alpha * alpha * phi_squared;
   const double det_gauge = v * v - 2.0 * alpha * phi_squared;

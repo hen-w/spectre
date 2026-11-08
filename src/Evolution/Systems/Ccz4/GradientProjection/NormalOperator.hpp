@@ -124,14 +124,10 @@ void apply_normal_matrix(gsl::not_null<VelocityVector*> result_w,
  * zeros. For a physical-unit normal \f$n/s\f$ with
  * \f$s=\phi m\f$ all speeds and the absolute matrix scale by \f$1/s\f$.
  *
- * It is an `ERROR` if \f$f\f$, \f$\alpha\f$ or \f$\phi\f$ is not positive, if
- * a nonzero characteristic
- * speed vanishes to within a relative tolerance (a sonic point, where
- * \f$A_n\f$ is not diagonalizable) or if the longitudinal shift speed collides
- * with a light-cone or 1+log speed (where the puncture gauge loses strong
- * hyperbolicity; in Minkowski space with unit lapse and zero shift this
- * happens at \f$f=3/4\f$ and \f$f=3/2\f$). The degeneracies are reported with
- * the state; none is regularized.
+ * It is an `ERROR` if \f$f\f$, \f$\alpha\f$ or \f$\phi\f$ is not positive.
+ * The characteristic transform is evaluated without speed-gap or denominator
+ * guards and without regularization, including near sonic points and coupled
+ * characteristic-speed collisions.
  *
  * The order of the 23 characteristic fields is: transverse-traceless
  * \f$(+,-)\f$ for the two polarizations; for each of the two tangent
@@ -176,10 +172,9 @@ class NormalCharacteristics {
    * where \f$T\f$ is `characteristic_fields`; \f$A_n\f$ maps the amplitudes
    * \f$(c,t)\f$ to \f$(\lambda c,0)\f$. The coupling \f$Kt\f$ is evaluated by
    * closed-form sector solves in the isotropic frame (block adjugates over
-   * the products of the paired speeds, which the constructor's degeneracy
-   * errors keep away from zero; no individual characteristic speed is divided
-   * by). `normal` must be the covector this decomposition was constructed
-   * with.
+   * the products of the paired speeds; no individual characteristic speed is
+   * divided by). `normal` must be the covector this decomposition was
+   * constructed with.
    */
   void full_characteristic_fields(gsl::not_null<NormalSubspaceVector*> fields,
                                   gsl::not_null<GradientVector*> tangential,
@@ -289,9 +284,8 @@ void apply_absolute_normal_matrix(gsl::not_null<VelocityVector*> result_w,
                                   const GradientVector& q, double f);
 
 /// The largest characteristic speed magnitude of \f$A_n\f$, evaluated from
-/// the analytic speeds without the degeneracy checks of
-/// `NormalCharacteristics`. It is an `ERROR` if \f$f\f$ or \f$\phi\f$ is not
-/// positive.
+/// the analytic speeds without constructing the characteristic transform.
+/// It is an `ERROR` if \f$f\f$ or \f$\phi\f$ is not positive.
 double largest_characteristic_speed(const LogMetricChart& chart,
                                     const PotentialVector& u,
                                     const std::array<double, 3>& normal,

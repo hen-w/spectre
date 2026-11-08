@@ -495,7 +495,7 @@ void test_near_collisions(const double f) {
   }
 }
 
-// Sonic points and gauge-speed collisions are reported, never regularized.
+// Near degeneracies are evaluated without a proximity cutoff.
 void test_degeneracies(const double f) {
   const auto state_with = [](const double lapse, const double phi,
                              const double shift_x) {
@@ -507,45 +507,50 @@ void test_degeneracies(const double f) {
   };
   const gp::LogMetricChart flat{gp::Matrix3{}};
   const std::array<double, 3> normal{{1.0, 0.0, 0.0}};
-  // beta.n = alpha phi m
-  CHECK_THROWS_WITH(
-      (gp::NormalCharacteristics{flat, state_with(0.5, 0.8, 0.4), normal, f}),
-      Catch::Matchers::ContainsSubstring("light-cone characteristic speed"));
-  // beta.n = phi m sqrt(2 alpha)
-  CHECK_THROWS_WITH(
-      (gp::NormalCharacteristics{flat, state_with(0.5, 0.8, 0.8), normal, f}),
-      Catch::Matchers::ContainsSubstring("A 1+log characteristic speed"));
-  // alpha phi = sqrt(4 f/3): longitudinal shift speed equals the light speed.
-  CHECK_THROWS_WITH(
-      (gp::NormalCharacteristics{
-          flat, state_with(std::sqrt(4.0 * f / 3.0), 1.0, 0.0), normal, f}),
-      Catch::Matchers::ContainsSubstring("coincides with a light-cone speed"));
-  // phi sqrt(2 alpha) = sqrt(4 f/3): longitudinal shift speed equals 1+log.
-  CHECK_THROWS_WITH(
-      (gp::NormalCharacteristics{flat, state_with(2.0 * f / 3.0, 1.0, 0.0),
-                                 normal, f}),
-      Catch::Matchers::ContainsSubstring("coincides with a 1+log speed"));
   // Away from exact degeneracy the decomposition is used.
   CHECK_NOTHROW((gp::NormalCharacteristics{
       flat, state_with(1.005 * 2.0 * f / 3.0, 1.0, 0.0), normal, f}));
+  // Distinct speeds inside the former 1e-10 relative-gap cutoff must remain
+  // usable. Do not require a well-conditioned inverse at these near collisions.
+  for (const double relative_offset : {-1.0e-12, 1.0e-12}) {
+    for (const double shift : {0.5, 1.0}) {
+      CAPTURE(f, shift, relative_offset);
+      const auto state = state_with(0.5, 1.0, shift * (1.0 + relative_offset));
+      const gp::NormalCharacteristics near_sonic{flat, state, normal, f};
+      gp::GradientVector jump_q{};
+      jump_q[1][gp::PotentialIndex::lapse] = 1.0;
+      gp::NormalSubspaceVector fields{};
+      gp::GradientVector tangential{};
+      near_sonic.full_characteristic_fields(make_not_null(&fields),
+                                            make_not_null(&tangential), normal,
+                                            gp::VelocityVector{}, jump_q);
+      for (const double value : fields) {
+        CHECK(std::isfinite(value));
+      }
+    }
+    for (const double lapse : {std::sqrt(4.0 * f / 3.0), 2.0 * f / 3.0}) {
+      CAPTURE(f, lapse, relative_offset);
+      const gp::NormalCharacteristics near_collision{
+          flat, state_with(lapse * (1.0 + relative_offset), 1.0, 0.0), normal,
+          f};
+      gp::NormalSubspaceVector z{};
+      z[gp::VelocityIndex::theta] = 1.0;
+      z[gp::VelocityIndex::trace_extrinsic_curvature] = 1.0;
+      const auto fields = near_collision.characteristic_fields(z);
+      for (const double value : fields) {
+        CHECK(std::isfinite(value));
+      }
+    }
+  }
 }
 
-// In unit Minkowski space with zero shift the longitudinal shift speed
-// sqrt(4 f/3) collides with the light speed at f = 3/4 and with the 1+log
-// speed at f = 3/2, where the continuum symbol is defective; a non-positive f
-// is rejected.
+// A non-positive Gamma-driver parameter is rejected.
 void test_gamma_driver_parameter() {
   const gp::LogMetricChart flat{gp::Matrix3{}};
   gp::PotentialVector minkowski{};
   minkowski[gp::PotentialIndex::lapse] = 1.0;
   minkowski[gp::PotentialIndex::conformal_factor] = 1.0;
   const std::array<double, 3> normal{{0.0, 1.0, 0.0}};
-  CHECK_THROWS_WITH(
-      (gp::NormalCharacteristics{flat, minkowski, normal, 0.75}),
-      Catch::Matchers::ContainsSubstring("coincides with a light-cone speed"));
-  CHECK_THROWS_WITH(
-      (gp::NormalCharacteristics{flat, minkowski, normal, 1.5}),
-      Catch::Matchers::ContainsSubstring("coincides with a 1+log speed"));
   for (const double f : {0.0, -0.5}) {
     CAPTURE(f);
     CHECK_THROWS_WITH((gp::NormalCharacteristics{flat, minkowski, normal, f}),
