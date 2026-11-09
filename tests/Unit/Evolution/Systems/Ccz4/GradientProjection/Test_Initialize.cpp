@@ -121,7 +121,7 @@ void test(const evolution::dg::subcell::ActiveGrid active_grid) {
       FunctionsOfTimeMap{},
       Variables<gp::System::variables_tag_list>{1, 3.0e3});
   tuples::TaggedTuple<> inboxes{};
-  const Parallel::GlobalCache<Metavariables<UseSubcell>> cache{};
+  Parallel::GlobalCache<Metavariables<UseSubcell>> cache{};
   gp::Actions::SetInitialData::apply(box, inboxes, cache, 0, tmpl::list<>{},
                                      static_cast<const Component*>(nullptr));
 

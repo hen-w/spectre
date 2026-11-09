@@ -19,6 +19,7 @@ spectre_target_sources(
   LocalOperators.cpp
   NeighborPackagedData.cpp
   NormalOperator.cpp
+  NumericInitialData.cpp
   PrepareChartFields.cpp
   TimeDerivative.cpp
   )
@@ -37,6 +38,7 @@ spectre_target_headers(
   LocalOperators.hpp
   NeighborPackagedData.hpp
   NormalOperator.hpp
+  NumericInitialData.hpp
   PointwiseFields.hpp
   PrepareChartFields.hpp
   StepActions.hpp
@@ -60,9 +62,11 @@ target_link_libraries(
   FiniteDifference
   GeneralRelativity
   GeneralRelativitySolutions
+  Importers
   LinearOperators
   Observer
   Options
+  Parallel
   Serialization
   SoCcz4
   Spectral

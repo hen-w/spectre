@@ -4,6 +4,9 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
+#include <optional>
+#include <type_traits>
 #include <vector>
 
 #include "DataStructures/DataBox/Tag.hpp"
@@ -11,11 +14,16 @@
 #include "DataStructures/Tensor/IndexType.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "DataStructures/VariablesTag.hpp"
+#include "Evolution/ComputeTags.hpp"
 #include "Evolution/Systems/Ccz4/FiniteDifference/Tags.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/Chart.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/LocalOperators.hpp"
+#include "Evolution/Systems/Ccz4/Tags.hpp"
 #include "NumericalAlgorithms/DiscontinuousGalerkin/Tags/OptionsGroup.hpp"
+#include "Options/Auto.hpp"
 #include "Options/String.hpp"
+#include "PointwiseFunctions/InitialDataUtilities/InitialData.hpp"
+#include "PointwiseFunctions/InitialDataUtilities/Tags/InitialData.hpp"
 #include "Utilities/TMPL.hpp"
 
 /// Option tags of the CCZ4 gradient-projection scheme.
@@ -50,6 +58,22 @@ struct ShellAngularModesToKill {
       "It must not exceed L on any shell element and is ignored on other "
       "elements."};
   using group = ::dg::OptionTags::DiscontinuousGalerkinGroup;
+};
+
+/// \brief The analytic solution the errors of the evolved fields are
+/// measured against, see
+/// `Ccz4::GradientProjection::Tags::AnalyticReference`.
+struct AnalyticReference {
+  struct FromInitialData {};
+  using type =
+      Options::Auto<std::unique_ptr<evolution::initial_data::InitialData>,
+                    FromInitialData>;
+  static constexpr Options::String help = {
+      "The analytic solution the observed errors of the evolved fields are "
+      "measured against. FromInitialData measures them against the initial "
+      "data; the errors are then unavailable when the initial data are "
+      "numeric."};
+  using group = ::Ccz4::OptionTags::Ccz4Group;
 };
 }  // namespace Ccz4::GradientProjection::OptionTags
 
@@ -181,5 +205,46 @@ struct ShellAngularModesToKill : db::SimpleTag {
   using option_tags = tmpl::list<OptionTags::ShellAngularModesToKill>;
   static constexpr bool pass_metavariables = false;
   static type create_from_options(const type modes) { return modes; }
+};
+
+/// \brief The analytic solution the errors of the evolved fields are
+/// measured against: `OptionTags::AnalyticReference` if set, else the initial
+/// data.
+struct AnalyticReference : db::SimpleTag {
+  using type = std::unique_ptr<evolution::initial_data::InitialData>;
+  using option_tags =
+      tmpl::list<OptionTags::AnalyticReference,
+                 evolution::initial_data::OptionTags::InitialData>;
+  static constexpr bool pass_metavariables = false;
+  static type create_from_options(const std::optional<type>& reference,
+                                  const type& initial_data) {
+    return (reference.has_value() ? *reference : initial_data)->get_clone();
+  }
+};
+
+/*!
+ * \brief Computes the analytic solution of the `AnalyticFieldsTagList` at the
+ * observer coordinates from `Tags::AnalyticReference`.
+ *
+ * \details This is `evolution::Tags::AnalyticSolutionsCompute` evaluated on
+ * `Tags::AnalyticReference` instead of the initial data; as there, a solution
+ * that is not an analytic solution (numeric initial data) yields
+ * `std::nullopt`.
+ */
+template <typename AnalyticFieldsTagList, bool UsingDgSubcell,
+          typename InitialDataList>
+struct AnalyticReferenceCompute
+    : evolution::Tags::AnalyticSolutionsCompute<
+          3, AnalyticFieldsTagList, UsingDgSubcell, InitialDataList> {
+  using Base = evolution::Tags::AnalyticSolutionsCompute<
+      3, AnalyticFieldsTagList, UsingDgSubcell, InitialDataList>;
+  using base = typename Base::base;
+  using return_type = typename Base::return_type;
+  // The initial data are the first argument of `Base`.
+  static_assert(std::is_same_v<tmpl::front<typename Base::argument_tags>,
+                               evolution::initial_data::Tags::InitialData>);
+  using argument_tags =
+      tmpl::push_front<tmpl::pop_front<typename Base::argument_tags>,
+                       AnalyticReference>;
 };
 }  // namespace Ccz4::GradientProjection::Tags

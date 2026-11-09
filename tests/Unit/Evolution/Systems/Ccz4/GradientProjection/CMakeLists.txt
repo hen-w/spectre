@@ -7,6 +7,7 @@ set(LIBRARY_SOURCES
   BoundaryConditions/Test_DirichletAnalytic.cpp
   BoundaryCorrections/Test_UpwindGradientProjection.cpp
   Test_Chart.cpp
+  Test_AnalyticReference.cpp
   Test_ErrorControl.cpp
   Test_Filter.cpp
   Test_FinalizeTimeDerivative.cpp
@@ -16,6 +17,7 @@ set(LIBRARY_SOURCES
   Test_LocalOperators.cpp
   Test_NeighborPackagedData.cpp
   Test_NormalOperator.cpp
+  Test_NumericInitialData.cpp
   Test_PrepareChartFields.cpp
   Test_StepActions.cpp
   Test_TimeDerivative.cpp
@@ -41,6 +43,7 @@ target_link_libraries(
   Evolution
   Framework
   GeneralRelativitySolutions
+  Importers
   LinearOperators
   Options
   SoCcz4

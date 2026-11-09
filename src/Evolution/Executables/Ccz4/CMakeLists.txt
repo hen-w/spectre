@@ -27,6 +27,7 @@ target_link_libraries(
   FiniteDifference
   GeneralRelativity
   GeneralRelativitySolutions
+  Importers
   LinearOperators
   Observer
   Options

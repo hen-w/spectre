@@ -17,6 +17,7 @@
 #include "Evolution/DgSubcell/Actions/ReconstructionCommunication.hpp"
 #include "Evolution/DgSubcell/Actions/SelectNumericalMethod.hpp"
 #include "Evolution/DgSubcell/Actions/TakeTimeStep.hpp"
+#include "Evolution/DgSubcell/GetActiveTag.hpp"
 #include "Evolution/DgSubcell/GetTciDecision.hpp"
 #include "Evolution/DgSubcell/NeighborReconstructedFaceSolution.hpp"
 #include "Evolution/DgSubcell/PrepareNeighborData.hpp"
@@ -55,12 +56,15 @@
 #include "Evolution/Systems/Ccz4/GradientProjection/FiniteDifferenceGradients.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/Initialize.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/NeighborPackagedData.hpp"
+#include "Evolution/Systems/Ccz4/GradientProjection/NumericInitialData.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/StepActions.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/SubcellStepActions.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/System.hpp"
 #include "Evolution/Systems/Ccz4/Solutions/Factory.hpp"
 #include "Evolution/Systems/Ccz4/SpectralFilter.hpp"
 #include "Evolution/Systems/Ccz4/Tags.hpp"
+#include "IO/Importers/Actions/RegisterWithElementDataReader.hpp"
+#include "IO/Importers/ElementDataReader.hpp"
 #include "IO/Observer/Actions/RegisterEvents.hpp"
 #include "IO/Observer/Helpers.hpp"
 #include "IO/Observer/ObserverComponent.hpp"
@@ -128,7 +132,9 @@ struct EvolutionMetavars {
   // it, only DG is used, with the single DG exchange.
   static constexpr bool use_dg_subcell = true;
   static constexpr size_t volume_dim = 3;
-  using initial_data_list = Ccz4::Solutions::all_solutions;
+  using initial_data_list =
+      tmpl::push_back<Ccz4::Solutions::all_solutions,
+                      Ccz4::GradientProjection::NumericInitialData>;
   using initial_data_tag = evolution::initial_data::Tags::InitialData;
   using system = Ccz4::GradientProjection::System;
   using temporal_id = Tags::TimeStepId;
@@ -145,8 +151,9 @@ struct EvolutionMetavars {
 
   using analytic_variables_tags = typename system::physical_tags;
 
-  using analytic_compute = evolution::Tags::AnalyticSolutionsCompute<
-      volume_dim, analytic_variables_tags, use_dg_subcell, initial_data_list>;
+  using analytic_compute =
+      Ccz4::GradientProjection::Tags::AnalyticReferenceCompute<
+          analytic_variables_tags, use_dg_subcell, initial_data_list>;
   using error_compute = Tags::ErrorsCompute<analytic_variables_tags>;
   using error_tags = db::wrap_tags_in<Tags::Error, analytic_variables_tags>;
   // Only the physical fields are observable: the stored gradients are
@@ -322,8 +329,8 @@ struct EvolutionMetavars {
           evolution::dg::Initialization::Domain<EvolutionMetavars>,
           Initialization::TimeStepperHistory<EvolutionMetavars>>,
       Initialization::Actions::NonconservativeSystem<system>,
-      // The subcell grid is set without initial data, which
-      // SetInitialData sets on the active grid.
+      // The subcell grid is set without initial data, which is set on the
+      // active grid in the ImportInitialData phase.
       tmpl::conditional_t<
           use_dg_subcell,
           tmpl::list<
@@ -336,13 +343,6 @@ struct EvolutionMetavars {
                   volume_dim, Ccz4::fd::Tags::Reconstructor>>,
               Actions::MutateApply<Ccz4::fd::ResizeTimeDerivatives>>,
           tmpl::list<>>,
-      Ccz4::GradientProjection::Actions::SetInitialData,
-      ::Actions::RandomizeVariables<typename system::variables_tag,
-                                    RandomizeInitialData>,
-      ::Actions::LocalizedPerturbation<typename system::variables_tag,
-                                       PerturbInitialData>,
-      Actions::MutateApply<
-          Ccz4::GradientProjection::EnforceAlgebraicConstraints>,
       Initialization::Actions::AddComputeTags<tmpl::push_back<
           StepChoosers::step_chooser_compute_tags<EvolutionMetavars,
                                                   local_time_stepping>,
@@ -357,42 +357,70 @@ struct EvolutionMetavars {
           Ccz4::GradientProjection::InitializeLocalOperators>,
       Parallel::Actions::TerminatePhase>>;
 
+  // The initial data, analytic or numeric, are set (and then perturbed and
+  // constrained) in the ImportInitialData phase. Numeric initial data are sent
+  // by the volume data reader only after all elements have registered with it,
+  // which the phase boundary after RegisterWithElementDataReader guarantees.
+  // The Initialization actions above do not read the values of the evolved
+  // fields. (InitializeRunEventsAndDenseTriggers must stay in the
+  // Initialization phase: the element array creates simple tags from options
+  // only for the actions of that phase.)
+  using import_initial_data_actions =
+      tmpl::list<Ccz4::GradientProjection::Actions::SetInitialData,
+                 Ccz4::GradientProjection::Actions::ReceiveNumericInitialData,
+                 ::Actions::RandomizeVariables<typename system::variables_tag,
+                                               RandomizeInitialData>,
+                 ::Actions::LocalizedPerturbation<
+                     typename system::variables_tag, PerturbInitialData>,
+                 Actions::MutateApply<
+                     Ccz4::GradientProjection::EnforceAlgebraicConstraints>,
+                 Parallel::Actions::TerminatePhase>;
+
   using dg_element_array_component = DgElementArray<
       EvolutionMetavars,
-      tmpl::list<Parallel::PhaseActions<Parallel::Phase::Initialization,
-                                        initialization_actions>,
+      tmpl::list<
+          Parallel::PhaseActions<Parallel::Phase::Initialization,
+                                 initialization_actions>,
 
-                 Parallel::PhaseActions<
-                     Parallel::Phase::InitializeTimeStepperHistory,
-                     SelfStart::self_start_procedure<step_actions, system>>,
+          Parallel::PhaseActions<
+              Parallel::Phase::RegisterWithElementDataReader,
+              tmpl::list<importers::Actions::RegisterWithElementDataReader,
+                         Parallel::Actions::TerminatePhase>>,
 
-                 Parallel::PhaseActions<
-                     Parallel::Phase::Register,
-                     tmpl::push_back<dg_registration_list,
-                                     Parallel::Actions::TerminatePhase>>,
+          Parallel::PhaseActions<Parallel::Phase::ImportInitialData,
+                                 import_initial_data_actions>,
 
-                 Parallel::PhaseActions<
-                     Parallel::Phase::Restart,
-                     tmpl::push_back<dg_registration_list,
-                                     Parallel::Actions::TerminatePhase>>,
+          Parallel::PhaseActions<
+              Parallel::Phase::InitializeTimeStepperHistory,
+              SelfStart::self_start_procedure<step_actions, system>>,
 
-                 Parallel::PhaseActions<
-                     Parallel::Phase::WriteCheckpoint,
-                     tmpl::list<evolution::Actions::RunEventsAndTriggers<
-                                    Triggers::WhenToCheck::AtCheckpoints>,
-                                Parallel::Actions::TerminatePhase>>,
+          Parallel::PhaseActions<
+              Parallel::Phase::Register,
+              tmpl::push_back<dg_registration_list,
+                              Parallel::Actions::TerminatePhase>>,
 
-                 Parallel::PhaseActions<
-                     Parallel::Phase::Evolve,
-                     tmpl::list<evolution::Actions::RunEventsAndTriggers<
-                                    Triggers::WhenToCheck::AtSlabs>,
-                                Actions::ChangeSlabSize, step_actions,
-                                Actions::MutateApply<AdvanceTime<>>,
-                                PhaseControl::Actions::ExecutePhaseChange>>,
-                 Parallel::PhaseActions<
-                     Parallel::Phase::PostFailureCleanup,
-                     tmpl::list<Actions::RunEventsOnFailure<Tags::Time>,
-                                Parallel::Actions::TerminatePhase>>>>;
+          Parallel::PhaseActions<
+              Parallel::Phase::Restart,
+              tmpl::push_back<dg_registration_list,
+                              Parallel::Actions::TerminatePhase>>,
+
+          Parallel::PhaseActions<
+              Parallel::Phase::WriteCheckpoint,
+              tmpl::list<evolution::Actions::RunEventsAndTriggers<
+                             Triggers::WhenToCheck::AtCheckpoints>,
+                         Parallel::Actions::TerminatePhase>>,
+
+          Parallel::PhaseActions<
+              Parallel::Phase::Evolve,
+              tmpl::list<evolution::Actions::RunEventsAndTriggers<
+                             Triggers::WhenToCheck::AtSlabs>,
+                         Actions::ChangeSlabSize, step_actions,
+                         Actions::MutateApply<AdvanceTime<>>,
+                         PhaseControl::Actions::ExecutePhaseChange>>,
+          Parallel::PhaseActions<
+              Parallel::Phase::PostFailureCleanup,
+              tmpl::list<Actions::RunEventsOnFailure<Tags::Time>,
+                         Parallel::Actions::TerminatePhase>>>>;
 
   struct registration
       : tt::ConformsTo<Parallel::protocols::RegistrationMetavariables> {
@@ -403,6 +431,7 @@ struct EvolutionMetavars {
   using component_list =
       tmpl::list<observers::Observer<EvolutionMetavars>,
                  observers::ObserverWriter<EvolutionMetavars>,
+                 importers::ElementDataReader<EvolutionMetavars>,
                  dg_element_array_component>;
 
   using const_global_cache_tags = tmpl::push_back<
@@ -414,6 +443,7 @@ struct EvolutionMetavars {
                           tmpl::list<>>,
       Ccz4::fd::Tags::EtaConstant, Ccz4::Tags::DampingFunctionKappa1,
       Ccz4::Tags::DampingFunctionKappa2, Ccz4::Tags::Kappa3, initial_data_tag,
+      Ccz4::GradientProjection::Tags::AnalyticReference,
       domain::Tags::ExternalBoundaryConditions<3>>;
 
   static constexpr Options::String help{
@@ -421,8 +451,10 @@ struct EvolutionMetavars {
       "with the discontinuous Galerkin upwind gradient-projection scheme, "
       "optionally with finite-difference subcells.\n\n"};
 
-  static constexpr std::array<Parallel::Phase, 5> default_phase_order{
+  static constexpr std::array<Parallel::Phase, 7> default_phase_order{
       {Parallel::Phase::Initialization,
+       Parallel::Phase::RegisterWithElementDataReader,
+       Parallel::Phase::ImportInitialData,
        Parallel::Phase::InitializeTimeStepperHistory, Parallel::Phase::Register,
        Parallel::Phase::Evolve, Parallel::Phase::Exit}};
 

@@ -50,7 +50,7 @@ struct AnalyticSolutionsCompute
                  tmpl::conditional_t<
                      UsingDgSubcell,
                      Events::Tags::ObserverCoordinates<Dim, Frame::Inertial>,
-                     domain::Tags::Coordinates<Dim, Frame::Inertial>>,
+                     ::domain::Tags::Coordinates<Dim, Frame::Inertial>>,
                  ::Tags::Time>;
 
   static void function(
