@@ -330,31 +330,6 @@ NormalCharacteristics::NormalCharacteristics(
   const std::array<double, 2> longitudinal_speeds{
       {0.5 * v + longitudinal_root, 0.5 * v - longitudinal_root}};
 
-  // Decoupling of the longitudinal shift block (see the class documentation):
-  // e_gamma = e_b = a1 Theta + a2 psi + a1p P + a2p s and
-  // e_beta = c1 Theta + c2 psi + c1p P + c2p s solve the Sylvester equations
-  // S E - E B = -C of the shift block S, the (Theta, psi) and (P, s) blocks B
-  // and their couplings C into the shift rates. delta_theta and delta_lapse
-  // vanish at the respective coupled-block speed collisions. No proximity
-  // cutoff or regularization is applied.
-  const double phi_squared = phi * phi;
-  const double d_theta = f - 0.75 * square(light);
-  const double delta_theta =
-      4.0 / 3.0 * square(d_theta) - 0.75 * square(v * light);
-  const double c1 = 2.0 * alpha / 3.0 * f * d_theta / delta_theta;
-  const double a1 = 2.0 * alpha / 3.0 * f * v / delta_theta;
-  const double c2 = 0.375 * alpha * phi_squared * a1;
-  const double a2 = (0.5 * alpha * phi_squared * c1 + v * c2) / f;
-  theta_coupling_ = {{a1, a2, c1, c2}};
-  const double d_lapse = f - 1.5 * alpha * phi_squared;
-  const double delta_lapse =
-      4.0 / 3.0 * square(d_lapse) - 1.5 * alpha * phi_squared * square(v);
-  const double c1p = 4.0 * alpha / 3.0 * f * d_lapse / delta_lapse;
-  const double a1p = 4.0 * alpha / 3.0 * f * v / delta_lapse;
-  const double c2p = -0.75 * phi_squared * a1p;
-  const double a2p = (c2p * v - c1p * phi_squared) / f;
-  lapse_coupling_ = {{a1p, a2p, c1p, c2p}};
-
   const double m = normal_magnitude_;
   for (size_t polarization = 0; polarization < 2; ++polarization) {
     speeds_[c_tensor + 2 * polarization] = m * light_speeds[0];
@@ -382,6 +357,38 @@ NormalCharacteristics::NormalCharacteristics(
 bool NormalCharacteristics::is_kernel_field(const size_t index) {
   return index == c_vector + 4 or index == c_vector + 9 or
          index == c_scalar + 8;
+}
+
+std::array<std::array<double, 4>, 2>
+NormalCharacteristics::individual_shift_couplings() const {
+  const double v = advection_;
+  const double alpha = lapse_;
+  const double phi = conformal_factor_;
+  const double f = f_;
+  const double light = alpha * phi;
+  // Decoupling of the longitudinal shift block (see the class documentation):
+  // e_gamma = e_b = a1 Theta + a2 psi + a1p P + a2p s and
+  // e_beta = c1 Theta + c2 psi + c1p P + c2p s solve the Sylvester equations
+  // S E - E B = -C of the shift block S, the (Theta, psi) and (P, s) blocks B
+  // and their couplings C into the shift rates. delta_theta and delta_lapse
+  // vanish at the respective coupled-block speed collisions. No proximity
+  // cutoff or regularization is applied.
+  const double phi_squared = phi * phi;
+  const double d_theta = f - 0.75 * square(light);
+  const double delta_theta =
+      4.0 / 3.0 * square(d_theta) - 0.75 * square(v * light);
+  const double c1 = 2.0 * alpha / 3.0 * f * d_theta / delta_theta;
+  const double a1 = 2.0 * alpha / 3.0 * f * v / delta_theta;
+  const double c2 = 0.375 * alpha * phi_squared * a1;
+  const double a2 = (0.5 * alpha * phi_squared * c1 + v * c2) / f;
+  const double d_lapse = f - 1.5 * alpha * phi_squared;
+  const double delta_lapse =
+      4.0 / 3.0 * square(d_lapse) - 1.5 * alpha * phi_squared * square(v);
+  const double c1p = 4.0 * alpha / 3.0 * f * d_lapse / delta_lapse;
+  const double a1p = 4.0 * alpha / 3.0 * f * v / delta_lapse;
+  const double c2p = -0.75 * phi_squared * a1p;
+  const double a2p = (c2p * v - c1p * phi_squared) / f;
+  return {{{{a1, a2, c1, c2}}, {{a1p, a2p, c1p, c2p}}}};
 }
 
 NormalSubspaceVector NormalCharacteristics::to_isotropic(
@@ -447,11 +454,14 @@ NormalSubspaceVector NormalCharacteristics::from_isotropic(
 
 NormalSubspaceVector NormalCharacteristics::characteristic_fields(
     const NormalSubspaceVector& z) const {
-  return fields_from_isotropic(to_isotropic(z));
+  const auto [theta_coupling, lapse_coupling] = individual_shift_couplings();
+  return fields_from_isotropic(to_isotropic(z), theta_coupling, lapse_coupling);
 }
 
 NormalSubspaceVector NormalCharacteristics::fields_from_isotropic(
-    const NormalSubspaceVector& iso) const {
+    const NormalSubspaceVector& iso,
+    const std::array<double, 4>& theta_coupling,
+    const std::array<double, 4>& lapse_coupling) const {
   const double v = advection_;
   const double alpha = lapse_;
   const double phi = conformal_factor_;
@@ -518,10 +528,10 @@ NormalSubspaceVector NormalCharacteristics::fields_from_isotropic(
       block_fields(0.5 * alpha * phi * phi, light, theta, psi);
   const auto gauge_fields =
       block_fields(-phi * phi, phi * std::sqrt(2.0 * alpha), big_p, s);
-  const double e_gamma = theta_coupling_[0] * theta + theta_coupling_[1] * psi +
-                         lapse_coupling_[0] * big_p + lapse_coupling_[1] * s;
-  const double e_beta = theta_coupling_[2] * theta + theta_coupling_[3] * psi +
-                        lapse_coupling_[2] * big_p + lapse_coupling_[3] * s;
+  const double e_gamma = theta_coupling[0] * theta + theta_coupling[1] * psi +
+                         lapse_coupling[0] * big_p + lapse_coupling[1] * s;
+  const double e_beta = theta_coupling[2] * theta + theta_coupling[3] * psi +
+                        lapse_coupling[2] * big_p + lapse_coupling[3] * s;
   const auto shift = shift_fields(v, 4.0 / 3.0, f_, gamma_n - e_gamma,
                                   dot(n, b) - e_gamma, dot(n, beta) - e_beta);
   result[c_scalar] = light_fields[0];
@@ -539,11 +549,14 @@ NormalSubspaceVector NormalCharacteristics::fields_from_isotropic(
 NormalSubspaceVector
 NormalCharacteristics::normal_fields_from_characteristic_fields(
     const NormalSubspaceVector& c) const {
-  return from_isotropic(isotropic_from_fields(c));
+  const auto [theta_coupling, lapse_coupling] = individual_shift_couplings();
+  return from_isotropic(
+      isotropic_from_fields(c, theta_coupling, lapse_coupling));
 }
 
 NormalSubspaceVector NormalCharacteristics::isotropic_from_fields(
-    const NormalSubspaceVector& c) const {
+    const NormalSubspaceVector& c, const std::array<double, 4>& theta_coupling,
+    const std::array<double, 4>& lapse_coupling) const {
   const double v = advection_;
   const double alpha = lapse_;
   const double phi = conformal_factor_;
@@ -561,10 +574,10 @@ NormalSubspaceVector NormalCharacteristics::isotropic_from_fields(
   const double psi = theta_psi[1];
   const double big_p = p_s[0];
   const double s = p_s[1];
-  const double e_gamma = theta_coupling_[0] * theta + theta_coupling_[1] * psi +
-                         lapse_coupling_[0] * big_p + lapse_coupling_[1] * s;
-  const double e_beta = theta_coupling_[2] * theta + theta_coupling_[3] * psi +
-                        lapse_coupling_[2] * big_p + lapse_coupling_[3] * s;
+  const double e_gamma = theta_coupling[0] * theta + theta_coupling[1] * psi +
+                         lapse_coupling[0] * big_p + lapse_coupling[1] * s;
+  const double e_beta = theta_coupling[2] * theta + theta_coupling[3] * psi +
+                        lapse_coupling[2] * big_p + lapse_coupling[3] * s;
   const auto shift = shift_values(v, 4.0 / 3.0, f_, c[c_scalar + 6],
                                   c[c_scalar + 7], c[c_scalar + 8]);
   const double gamma_n = shift[0] + e_gamma;
@@ -658,7 +671,31 @@ NormalSubspaceVector NormalCharacteristics::isotropic_from_fields(
 
 NormalSubspaceVector NormalCharacteristics::apply_sign(
     const NormalSubspaceVector& z) const {
-  NormalSubspaceVector fields = characteristic_fields(z);
+  // A whole sign subspace suffices here. Remove the longitudinal shift of
+  // the same sign from each driven scalar column before applying sign(M).
+  const double v = advection_;
+  const double shift_root = std::sqrt(0.25 * v * v + 4.0 * f_ / 3.0);
+  const auto coupling = [v, shift_root](const double momentum_scale,
+                                        const double wave_speed,
+                                        const double source) {
+    const auto response = [v, shift_root](const double speed) {
+      return 1.0 / (speed < 0.0 ? speed - (0.5 * v + shift_root)
+                                : speed - (0.5 * v - shift_root));
+    };
+    const double plus = response(v + wave_speed);
+    const double minus = response(v - wave_speed);
+    return std::array<double, 4>{
+        {0.5 * source * (plus + minus),
+         0.5 * source * (momentum_scale / wave_speed) * (plus - minus), 0.0,
+         0.0}};
+  };
+  const double phi2 = square(conformal_factor_);
+  const auto theta_coupling = coupling(
+      0.5 * lapse_ * phi2, lapse_ * conformal_factor_, -2.0 * lapse_ / 3.0);
+  const auto lapse_coupling = coupling(
+      -phi2, conformal_factor_ * std::sqrt(2.0 * lapse_), -4.0 * lapse_ / 3.0);
+  NormalSubspaceVector fields =
+      fields_from_isotropic(to_isotropic(z), theta_coupling, lapse_coupling);
   for (size_t k = 0; k < number_of_normal_components; ++k) {
     if (is_kernel_field(k)) {
       gsl::at(fields, k) = 0.0;
@@ -666,12 +703,14 @@ NormalSubspaceVector NormalCharacteristics::apply_sign(
       gsl::at(fields, k) = -gsl::at(fields, k);
     }
   }
-  return normal_fields_from_characteristic_fields(fields);
+  return from_isotropic(
+      isotropic_from_fields(fields, theta_coupling, lapse_coupling));
 }
 
 NormalSubspaceVector NormalCharacteristics::isotropic_stationary_coupling(
     const std::array<double, 3>& normal,
     const GradientVector& tangential) const {
+  const auto [theta_coupling, lapse_coupling] = individual_shift_couplings();
   const double v = advection_;
   const double alpha = lapse_;
   const double phi = conformal_factor_;
@@ -813,11 +852,11 @@ NormalSubspaceVector NormalCharacteristics::isotropic_stationary_coupling(
   const double b_psi = b_gamma_n + 4.0 * b_ell;
   const double b_big_p = b_k - 2.0 * b_theta;
   const double e_gamma_b =
-      theta_coupling_[0] * b_theta + theta_coupling_[1] * b_psi +
-      lapse_coupling_[0] * b_big_p + lapse_coupling_[1] * b_s;
-  const double e_beta_b =
-      theta_coupling_[2] * b_theta + theta_coupling_[3] * b_psi +
-      lapse_coupling_[2] * b_big_p + lapse_coupling_[3] * b_s;
+      theta_coupling[0] * b_theta + theta_coupling[1] * b_psi +
+      lapse_coupling[0] * b_big_p + lapse_coupling[1] * b_s;
+  const double e_beta_b = theta_coupling[2] * b_theta +
+                          theta_coupling[3] * b_psi +
+                          lapse_coupling[2] * b_big_p + lapse_coupling[3] * b_s;
   const double k_theta =
       (v * b_theta - 0.5 * alpha * phi_squared * b_psi) / det_light;
   const double k_psi = (v * b_psi - 2.0 * alpha * b_theta) / det_light;
@@ -827,13 +866,12 @@ NormalSubspaceVector NormalCharacteristics::isotropic_stationary_coupling(
   const double k_gamma_tilde = -e_beta_b / f_;
   const double k_beta_tilde =
       0.75 * (b_gamma_n - e_gamma_b - v * k_gamma_tilde);
-  const double k_gamma_n = k_gamma_tilde + theta_coupling_[0] * k_theta +
-                           theta_coupling_[1] * k_psi +
-                           lapse_coupling_[0] * k_big_p +
-                           lapse_coupling_[1] * k_s;
-  const double k_beta_n =
-      k_beta_tilde + theta_coupling_[2] * k_theta + theta_coupling_[3] * k_psi +
-      lapse_coupling_[2] * k_big_p + lapse_coupling_[3] * k_s;
+  const double k_gamma_n =
+      k_gamma_tilde + theta_coupling[0] * k_theta + theta_coupling[1] * k_psi +
+      lapse_coupling[0] * k_big_p + lapse_coupling[1] * k_s;
+  const double k_beta_n = k_beta_tilde + theta_coupling[2] * k_theta +
+                          theta_coupling[3] * k_psi +
+                          lapse_coupling[2] * k_big_p + lapse_coupling[3] * k_s;
   const double k_ell = 0.25 * (k_psi - k_gamma_n);
   const double k_trace = k_big_p + 2.0 * k_theta;
   const double k_x = light_scalar[0] + k_big_p;
@@ -895,6 +933,7 @@ void NormalCharacteristics::full_characteristic_fields(
     const gsl::not_null<GradientVector*> tangential,
     const std::array<double, 3>& normal, const VelocityVector& jump_w,
     const GradientVector& jump_q) const {
+  const auto [theta_coupling, lapse_coupling] = individual_shift_couplings();
   NormalSubspaceVector z{};
   split_jump(make_not_null(&z), tangential, normal, jump_w, jump_q);
   NormalSubspaceVector iso = to_isotropic(z);
@@ -903,7 +942,7 @@ void NormalCharacteristics::full_characteristic_fields(
   for (size_t k = 0; k < number_of_normal_components; ++k) {
     gsl::at(iso, k) += gsl::at(coupling, k);
   }
-  *fields = fields_from_isotropic(iso);
+  *fields = fields_from_isotropic(iso, theta_coupling, lapse_coupling);
 }
 
 void NormalCharacteristics::full_fields_from_characteristic_fields(
@@ -911,9 +950,11 @@ void NormalCharacteristics::full_fields_from_characteristic_fields(
     const gsl::not_null<GradientVector*> jump_q,
     const std::array<double, 3>& normal, const NormalSubspaceVector& fields,
     const GradientVector& tangential) const {
+  const auto [theta_coupling, lapse_coupling] = individual_shift_couplings();
   const NormalSubspaceVector coupling =
       isotropic_stationary_coupling(normal, tangential);
-  NormalSubspaceVector iso = isotropic_from_fields(fields);
+  NormalSubspaceVector iso =
+      isotropic_from_fields(fields, theta_coupling, lapse_coupling);
   for (size_t k = 0; k < number_of_normal_components; ++k) {
     gsl::at(iso, k) -= gsl::at(coupling, k);
   }
@@ -996,19 +1037,11 @@ void NormalCharacteristics::apply_upwind_and_penalties(
     // full transform up to the kernel projector, so the penalty is sigma_p
     // times the jump plus (sigma_g - sigma_p) P_g; the upwinding is the sign
     // route on the flux.
-    NormalSubspaceVector weighted = characteristic_fields(flux);
-    for (size_t k = 0; k < number_of_normal_components; ++k) {
-      if (is_kernel_field(k)) {
-        gsl::at(weighted, k) = 0.0;
-      } else if (gsl::at(speeds_, k) < 0.0) {
-        gsl::at(weighted, k) *= -upwind_factor;
-      } else {
-        gsl::at(weighted, k) *= upwind_factor;
-      }
+    NormalSubspaceVector weighted = apply_sign(flux);
+    for (double& value : weighted) {
+      value *= upwind_factor;
     }
-    embed_normal_subspace_vector(
-        result_w, result_q, normal,
-        normal_fields_from_characteristic_fields(weighted));
+    embed_normal_subspace_vector(result_w, result_q, normal, weighted);
     for (size_t a = 0; a < number_of_velocities; ++a) {
       gsl::at(*result_w, a) += sigma_p * gsl::at(jump_w, a);
     }
@@ -1035,7 +1068,9 @@ void NormalCharacteristics::apply_upwind_and_penalties(
   for (size_t k = 0; k < number_of_normal_components; ++k) {
     gsl::at(iso, k) += gsl::at(coupling, k);
   }
-  NormalSubspaceVector weighted = fields_from_isotropic(iso);
+  const auto [theta_coupling, lapse_coupling] = individual_shift_couplings();
+  NormalSubspaceVector weighted =
+      fields_from_isotropic(iso, theta_coupling, lapse_coupling);
   for (size_t k = 0; k < number_of_normal_components; ++k) {
     if (is_kernel_field(k)) {
       gsl::at(weighted, k) *= sigma_g;
@@ -1044,7 +1079,8 @@ void NormalCharacteristics::apply_upwind_and_penalties(
           upwind_factor * std::abs(gsl::at(speeds_, k)) + sigma_p;
     }
   }
-  NormalSubspaceVector iso_out = isotropic_from_fields(weighted);
+  NormalSubspaceVector iso_out =
+      isotropic_from_fields(weighted, theta_coupling, lapse_coupling);
   for (size_t k = 0; k < number_of_normal_components; ++k) {
     gsl::at(iso_out, k) -= sigma_t * gsl::at(coupling, k);
   }

@@ -49,8 +49,10 @@
 #include "Evolution/Systems/Ccz4/FiniteDifference/Tags.hpp"
 #include "Evolution/Systems/Ccz4/FiniteDifference/TraceATildeCompute.hpp"
 #include "Evolution/Systems/Ccz4/FiniteDifference/UnlimitedDeg4Prim.hpp"
+#include "Evolution/Systems/Ccz4/GradientProjection/BoundaryConditions/ConstraintRadiationPreserving.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/BoundaryConditions/DirichletAnalytic.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/BoundaryCorrections/UpwindGradientProjection.hpp"
+#include "Evolution/Systems/Ccz4/GradientProjection/BoundaryReadoutActions.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/Filter.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/FinalizeTimeDerivative.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/FiniteDifferenceGradients.hpp"
@@ -226,6 +228,8 @@ struct EvolutionMetavars {
         tmpl::pair<
             Ccz4::BoundaryConditions::BoundaryCondition,
             tmpl::list<
+                Ccz4::GradientProjection::BoundaryConditions::
+                    ConstraintRadiationPreserving,
                 Ccz4::GradientProjection::BoundaryConditions::DirichletAnalytic,
                 domain::BoundaryConditions::Periodic<
                     Ccz4::BoundaryConditions::BoundaryCondition>>>,
@@ -355,6 +359,11 @@ struct EvolutionMetavars {
           evolution::dg::Initialization::SpectralFilters<
               volume_dim, typename system::variables_tag::tags_list>,
           Ccz4::GradientProjection::InitializeLocalOperators>,
+      // The boundary readouts of a ConstraintRadiationPreserving face are a
+      // second time-stepped group (SystemWithBoundaryReadouts), allocated
+      // here (after the active grid and the volume history are set) and set
+      // from the initial data before the self-start.
+      Ccz4::GradientProjection::Actions::InitializeBoundaryReadouts,
       Parallel::Actions::TerminatePhase>>;
 
   // The initial data, analytic or numeric, are set (and then perturbed and
@@ -392,7 +401,12 @@ struct EvolutionMetavars {
 
           Parallel::PhaseActions<
               Parallel::Phase::InitializeTimeStepperHistory,
-              SelfStart::self_start_procedure<step_actions, system>>,
+              tmpl::push_front<
+                  SelfStart::self_start_procedure<
+                      step_actions,
+                      Ccz4::GradientProjection::SystemWithBoundaryReadouts>,
+                  Ccz4::GradientProjection::Actions::
+                      SetInitialBoundaryReadouts>>,
 
           Parallel::PhaseActions<
               Parallel::Phase::Register,

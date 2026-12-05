@@ -101,6 +101,7 @@
 #include "Evolution/Systems/Ccz4/FiniteDifference/UnlimitedDeg4Prim.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/BoundaryConditions/DirichletAnalytic.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/BoundaryCorrections/UpwindGradientProjection.hpp"
+#include "Evolution/Systems/Ccz4/GradientProjection/BoundaryReadoutActions.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/Chart.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/Filter.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/FiniteDifferenceGradients.hpp"
@@ -313,7 +314,8 @@ using initialization_actions = tmpl::flatten<tmpl::list<
     evolution::dg::Initialization::Mortars<3>,
     Initialization::Actions::AddSimpleTags<Ccz4::fd::SetInitialEta,
                                            Ccz4::fd::SetK0>,
-    Initialization::Actions::InitializeItems<gp::InitializeLocalOperators>>>;
+    Initialization::Actions::InitializeItems<gp::InitializeLocalOperators>,
+    gp::Actions::InitializeBoundaryReadouts>>;
 
 // The production DG-subcell step and the time advance.
 using evolve_actions = tmpl::push_back<gp::subcell_step_actions,
@@ -342,7 +344,10 @@ struct Component {
               ActionTesting::InitializeDataBox<simple_tags, compute_tags>>>,
       Parallel::PhaseActions<
           Parallel::Phase::InitializeTimeStepperHistory,
-          SelfStart::self_start_procedure<gp::subcell_step_actions, system>>,
+          tmpl::push_front<
+              SelfStart::self_start_procedure<gp::subcell_step_actions,
+                                              gp::SystemWithBoundaryReadouts>,
+              gp::Actions::SetInitialBoundaryReadouts>>,
       Parallel::PhaseActions<Parallel::Phase::Evolve, evolve_actions>>;
 };
 

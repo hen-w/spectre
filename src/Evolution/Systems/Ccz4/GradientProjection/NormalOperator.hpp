@@ -151,7 +151,9 @@ class NormalCharacteristics {
   NormalSubspaceVector normal_fields_from_characteristic_fields(
       const NormalSubspaceVector& c) const;
 
-  /// \f$\mathrm{sign}(M)z\f$, zero on the structural kernel.
+  /// \f$\mathrm{sign}(M)z\f$, zero on the structural kernel. Resolves
+  /// the positive and negative subspaces together within each sign, including
+  /// coincident light or lapse and longitudinal-shift speeds.
   NormalSubspaceVector apply_sign(const NormalSubspaceVector& z) const;
 
   /*!
@@ -237,9 +239,13 @@ class NormalCharacteristics {
   NormalSubspaceVector to_isotropic(const NormalSubspaceVector& z) const;
   NormalSubspaceVector from_isotropic(const NormalSubspaceVector& z) const;
   NormalSubspaceVector fields_from_isotropic(
-      const NormalSubspaceVector& iso) const;
+      const NormalSubspaceVector& iso,
+      const std::array<double, 4>& theta_coupling,
+      const std::array<double, 4>& lapse_coupling) const;
   NormalSubspaceVector isotropic_from_fields(
-      const NormalSubspaceVector& c) const;
+      const NormalSubspaceVector& c,
+      const std::array<double, 4>& theta_coupling,
+      const std::array<double, 4>& lapse_coupling) const;
   // The isotropic components of the stationary coupling Kt of a tangential
   // gradient jump, from the closed-form sector solves of M(Kt) = F(0,t) with
   // zero kernel characteristic content.
@@ -253,6 +259,10 @@ class NormalCharacteristics {
                           const std::array<double, 3>& normal,
                           const VelocityVector& jump_w, double weight) const;
 
+  // Coefficients for resolving individual eigenvectors. Only callers that
+  // need individual fields require these potentially singular coefficients.
+  std::array<std::array<double, 4>, 2> individual_shift_couplings() const;
+
   LogMetricChart chart_;
   Matrix3 sqrt_metric_{};
   Matrix3 inverse_sqrt_metric_{};
@@ -265,9 +275,6 @@ class NormalCharacteristics {
   double lapse_ = 0.0;
   double conformal_factor_ = 0.0;
   double f_ = 0.0;
-  // Decoupling of the longitudinal shift block from (Theta, psi) and (P, s).
-  std::array<double, 4> theta_coupling_{};
-  std::array<double, 4> lapse_coupling_{};
   NormalSubspaceVector speeds_{};
 };
 

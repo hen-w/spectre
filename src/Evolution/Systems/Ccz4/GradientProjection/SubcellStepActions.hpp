@@ -14,6 +14,7 @@
 #include "Evolution/Systems/Ccz4/FiniteDifference/EnforceTracelessDtConformalMetric.hpp"
 #include "Evolution/Systems/Ccz4/FiniteDifference/GhostData.hpp"
 #include "Evolution/Systems/Ccz4/FiniteDifference/SoTimeDerivative.hpp"
+#include "Evolution/Systems/Ccz4/GradientProjection/BoundaryReadoutActions.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/FiniteDifferenceGradients.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/StepActions.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/System.hpp"
@@ -39,6 +40,9 @@ namespace Ccz4::GradientProjection {
  *   (`Actions::ComputeFiniteDifferenceGradients`), exchange the physical
  *   fields and the gradients, and take the finite-difference step with
  *   `Ccz4::fd::SoTimeDerivative` and same-time Kreiss-Oliger dissipation.
+ *   They record, advance and clean the boundary readouts of
+ *   `SystemWithBoundaryReadouts` together with the volume; the readouts have
+ *   no points on these elements.
  *
  * By default, every element sends both exchanges to all its neighbors; how
  * they are consumed depends only on the receiver's method. With the active
@@ -96,9 +100,10 @@ using subcell_step_actions = tmpl::flatten<tmpl::list<
         ::Ccz4::fd::SoTimeDerivative>,
     ::Actions::MutateApply<::Ccz4::fd::AddKreissOligerDissipation>,
     ::Actions::MutateApply<::Ccz4::fd::EnforceTracelessDtConformalMetric>,
-    ::Actions::MutateApply<RecordTimeStepperData<System>>,
-    evolution::Actions::RunEventsAndDenseTriggers<tmpl::list<>>,
-    ::Actions::MutateApply<UpdateU<System, false>>,
-    ::Actions::MutateApply<CleanHistory<System>>,
+    ::Actions::MutateApply<RecordTimeStepperData<SystemWithBoundaryReadouts>>,
+    evolution::Actions::RunEventsAndDenseTriggers<
+        tmpl::list<>, tmpl::list<Tags::BoundaryReadouts>>,
+    ::Actions::MutateApply<UpdateU<SystemWithBoundaryReadouts, false>>,
+    ::Actions::MutateApply<CleanHistory<SystemWithBoundaryReadouts>>,
     ::Actions::Label<evolution::dg::subcell::Actions::Labels::EndOfSolvers>>>;
 }  // namespace Ccz4::GradientProjection

@@ -1221,6 +1221,11 @@ using MathWrapperVectorType = tmpl::conditional_t<
 template <typename Tags>
 auto make_math_wrapper(const gsl::not_null<Variables<Tags>*> data) {
   using Vector = Variables_detail::MathWrapperVectorType<Tags>;
+  // Variables without points have no data to reference.
+  if (UNLIKELY(data->size() == 0)) {
+    Vector empty{};
+    return make_math_wrapper(&empty);
+  }
   Vector referencing(data->data(), data->size());
   return make_math_wrapper(&referencing);
 }
@@ -1228,6 +1233,10 @@ auto make_math_wrapper(const gsl::not_null<Variables<Tags>*> data) {
 template <typename Tags>
 auto make_math_wrapper(const Variables<Tags>& data) {
   using Vector = Variables_detail::MathWrapperVectorType<Tags>;
+  if (UNLIKELY(data.size() == 0)) {
+    const Vector empty{};
+    return make_math_wrapper(empty);
+  }
   const Vector referencing(
       const_cast<typename Vector::value_type*>(data.data()), data.size());
   return make_math_wrapper(referencing);

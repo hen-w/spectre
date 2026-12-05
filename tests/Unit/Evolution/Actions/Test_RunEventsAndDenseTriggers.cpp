@@ -765,6 +765,174 @@ EventsAndDenseTriggers make_events_and_dense_triggers() {
   return EventsAndDenseTriggers(std::move(events_and_dense_triggers));
 }
 
+// Several time-stepped groups of different sizes, one of them empty, each
+// with its own history (as for a group evolved only on the external faces
+// of some elements): dense output interpolates each opted-in group and
+// restores each of them.
+struct GroupVar1 : db::SimpleTag {
+  using type = Scalar<DataVector>;
+};
+struct GroupVar2 : db::SimpleTag {
+  using type = Scalar<DataVector>;
+};
+struct GroupVar3 : db::SimpleTag {
+  using type = Scalar<DataVector>;
+};
+using group_tag_1 = Tags::Variables<tmpl::list<GroupVar1>>;
+using group_tag_2 = Tags::Variables<tmpl::list<GroupVar2>>;
+using group_tag_3 = Tags::Variables<tmpl::list<GroupVar3>>;
+
+struct RecordGroups : public Event {
+  RecordGroups() = default;
+  explicit RecordGroups(CkMigrateMessage* const /*msg*/) {}
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+  WRAPPED_PUPable_decl_template(RecordGroups);  // NOLINT
+#pragma GCC diagnostic pop
+
+  using compute_tags_for_observation_box = tmpl::list<>;
+  using return_tags = tmpl::list<>;
+  using argument_tags =
+      tmpl::list<Tags::Time, group_tag_1, group_tag_2, group_tag_3>;
+
+  template <typename Metavariables, typename ArrayIndex, typename Component>
+  void operator()(const double time, const group_tag_1::type& group_1,
+                  const group_tag_2::type& group_2,
+                  const group_tag_3::type& group_3,
+                  Parallel::GlobalCache<Metavariables>& /*cache*/,
+                  const ArrayIndex& /*array_index*/,
+                  const Component* const /*meta*/,
+                  const ObservationValue& /*observation_value*/) const {
+    calls.emplace_back(time, group_1, group_2, group_3);
+  }
+
+  using is_ready_argument_tags = tmpl::list<>;
+  template <typename Metavariables, typename ArrayIndex, typename Component>
+  bool is_ready(Parallel::GlobalCache<Metavariables>& /*cache*/,
+                const ArrayIndex& /*array_index*/,
+                const Component* const /*meta*/) const {
+    return true;
+  }
+
+  bool needs_evolved_variables() const override { return true; }
+
+  static std::vector<std::tuple<double, group_tag_1::type, group_tag_2::type,
+                                group_tag_3::type>>
+      calls;
+};
+
+std::vector<
+    std::tuple<double, group_tag_1::type, group_tag_2::type, group_tag_3::type>>
+    RecordGroups::calls{};
+PUP::able::PUP_ID RecordGroups::my_PUP_ID = 0;  // NOLINT
+
+struct GroupSystem {
+  using variables_tag = group_tag_1;
+};
+
+template <typename Metavariables>
+struct GroupComponent {
+  using metavariables = Metavariables;
+  using chare_type = ActionTesting::MockArrayChare;
+  using array_index = int;
+  using simple_tags_from_options =
+      tmpl::list<Tags::TimeStepId, Tags::TimeStep, Tags::Time,
+                 ::Tags::PreviousTriggerTime, group_tag_1,
+                 Tags::HistoryEvolvedVariables<group_tag_1>, group_tag_2,
+                 Tags::HistoryEvolvedVariables<group_tag_2>, group_tag_3,
+                 Tags::HistoryEvolvedVariables<group_tag_3>,
+                 ::Tags::EventsAndDenseTriggers, domain::Tags::NeighborMesh<1>,
+                 domain::Tags::Element<1>>;
+  using compute_tags = time_stepper_ref_tags<TimeStepper>;
+
+  using phase_dependent_action_list = tmpl::list<
+      Parallel::PhaseActions<Parallel::Phase::Initialization,
+                             tmpl::list<ActionTesting::InitializeDataBox<
+                                 tmpl::list<>, compute_tags>>>,
+      Parallel::PhaseActions<
+          Parallel::Phase::Testing,
+          tmpl::list<evolution::Actions::RunEventsAndDenseTriggers<
+              tmpl::list<>, tmpl::list<group_tag_2, group_tag_3>>>>>;
+};
+
+struct GroupMetavariables {
+  using system = GroupSystem;
+  using component_list = tmpl::list<GroupComponent<GroupMetavariables>>;
+  using const_global_cache_tags =
+      tmpl::list<Tags::ConcreteTimeStepper<TimeStepper>>;
+  struct factory_creation
+      : tt::ConformsTo<Options::protocols::FactoryCreation> {
+    using factory_classes =
+        tmpl::map<tmpl::pair<DenseTrigger, tmpl::list<TestTrigger>>,
+                  tmpl::pair<Event, tmpl::list<RecordGroups>>>;
+  };
+};
+
+void test_several_groups() {
+  using component = GroupComponent<GroupMetavariables>;
+  using MockRuntimeSystem =
+      ActionTesting::MockRuntimeSystem<GroupMetavariables>;
+  const Slab slab(0.0, 4.0);
+  const TimeStepId time_step_id(true, 0, slab.start());
+  const TimeDelta step = slab.duration() / 4;
+  const double start_time = time_step_id.step_time().value();
+  const double trigger_time = start_time + 0.5 * step.value();
+  RecordGroups::calls.clear();
+
+  // The groups at the step start, their rates and their current values.
+  const auto start_1 = group_tag_1::type{1, 8.0};
+  const auto start_2 = group_tag_2::type{3, -2.0};
+  const auto start_3 = group_tag_3::type{0, 0.0};
+  const db::prefix_variables<Tags::dt, group_tag_1::type> rate_1{1, 1.0};
+  const db::prefix_variables<Tags::dt, group_tag_2::type> rate_2{3, 4.0};
+  const db::prefix_variables<Tags::dt, group_tag_3::type> rate_3{0, 0.0};
+  const auto current_1 = group_tag_1::type{1, 123.0};
+  const auto current_2 = group_tag_2::type{3, 77.0};
+  const auto current_3 = group_tag_3::type{0, 0.0};
+  TimeSteppers::History<group_tag_1::type> history_1(1);
+  TimeSteppers::History<group_tag_2::type> history_2(1);
+  TimeSteppers::History<group_tag_3::type> history_3(1);
+  history_1.insert(time_step_id, start_1, rate_1);
+  history_2.insert(time_step_id, start_2, rate_2);
+  history_3.insert(time_step_id, start_3, rate_3);
+
+  EventsAndDenseTriggers::ConstructionType events_and_dense_triggers{};
+  events_and_dense_triggers.emplace_back(
+      std::make_unique<TestTrigger>(start_time, trigger_time, true,
+                                    std::numeric_limits<double>::infinity()),
+      make_vector<std::unique_ptr<Event>>(std::make_unique<RecordGroups>()));
+  MockRuntimeSystem runner{{std::make_unique<TimeSteppers::AdamsBashforth>(1)}};
+  ActionTesting::emplace_array_component_and_initialize<component>(
+      make_not_null(&runner), ActionTesting::NodeId{0},
+      ActionTesting::LocalCoreId{0}, 0, {}, time_step_id, step, start_time,
+      std::optional<double>{}, current_1, std::move(history_1), current_2,
+      std::move(history_2), current_3, std::move(history_3),
+      EventsAndDenseTriggers(std::move(events_and_dense_triggers)),
+      typename domain::Tags::NeighborMesh<1>::type{},
+      Element<1>{ElementId<1>{0}, {}});
+  ActionTesting::set_phase(make_not_null(&runner), Parallel::Phase::Testing);
+  CHECK(ActionTesting::next_action_if_ready<component>(make_not_null(&runner),
+                                                       0));
+  // Euler dense output of every group.
+  REQUIRE(RecordGroups::calls.size() == 1);
+  const auto& [observed_time, group_1, group_2, group_3] =
+      RecordGroups::calls[0];
+  CHECK(observed_time == trigger_time);
+  const double elapsed = trigger_time - start_time;
+  CHECK(group_1 == group_tag_1::type{1, 8.0 + elapsed});
+  CHECK(group_2 == group_tag_2::type{3, -2.0 + 4.0 * elapsed});
+  CHECK(group_3.number_of_grid_points() == 0);
+  // Every group is restored.
+  CHECK(ActionTesting::get_databox_tag<component, group_tag_1>(runner, 0) ==
+        current_1);
+  CHECK(ActionTesting::get_databox_tag<component, group_tag_2>(runner, 0) ==
+        current_2);
+  CHECK(ActionTesting::get_databox_tag<component, group_tag_3>(runner, 0) ==
+        current_3);
+  CHECK(ActionTesting::get_databox_tag<component, Tags::Time>(runner, 0) ==
+        start_time);
+}
+
 void test_p_refine() {
   auto box = db::create<db::AddSimpleTags<::Tags::EventsAndDenseTriggers,
                                           ::Tags::PreviousTriggerTime,
@@ -847,6 +1015,7 @@ SPECTRE_TEST_CASE("Unit.Evolution.RunEventsAndDenseTriggers",
   register_classes_with_charm<TimeSteppers::AdamsBashforth,
                               TimeSteppers::Rk3HesthavenSsp>();
   register_factory_classes_with_charm<Metavariables<tmpl::list<>>>();
+  register_classes_with_charm<RecordGroups>();
 
   for (const auto time_runs_forward : {true, false}) {
     test<test_cases::NoPostprocessors>(time_runs_forward);
@@ -858,6 +1027,7 @@ SPECTRE_TEST_CASE("Unit.Evolution.RunEventsAndDenseTriggers",
   static_assert(tt::assert_conforms_to_v<
                 evolution::Actions::ProjectRunEventsAndDenseTriggers,
                 amr::protocols::Projector>);
+  test_several_groups();
   test_p_refine();
   test_h_split();
   test_h_join();

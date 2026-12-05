@@ -63,8 +63,10 @@
 #include "Evolution/Systems/Ccz4/Ccz4WrappedGr.hpp"
 #include "Evolution/Systems/Ccz4/FiniteDifference/EnforceConstrainedEvolution.hpp"
 #include "Evolution/Systems/Ccz4/FiniteDifference/System.hpp"
+#include "Evolution/Systems/Ccz4/GradientProjection/BoundaryConditions/BoundaryReadouts.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/BoundaryConditions/DirichletAnalytic.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/BoundaryCorrections/UpwindGradientProjection.hpp"
+#include "Evolution/Systems/Ccz4/GradientProjection/BoundaryReadoutActions.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/Chart.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/FinalizeTimeDerivative.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/Initialize.hpp"
@@ -341,10 +343,14 @@ struct Component {
               evolution::dg::Initialization::Mortars<3>,
               Initialization::Actions::InitializeItems<
                   gp::InitializeLocalOperators>,
-              gp::Actions::SetInitialData>>,
+              gp::Actions::SetInitialData,
+              gp::Actions::InitializeBoundaryReadouts>>,
       Parallel::PhaseActions<
           Parallel::Phase::InitializeTimeStepperHistory,
-          SelfStart::self_start_procedure<gp::step_actions, system>>,
+          tmpl::push_front<
+              SelfStart::self_start_procedure<gp::step_actions,
+                                              gp::SystemWithBoundaryReadouts>,
+              gp::Actions::SetInitialBoundaryReadouts>>,
       Parallel::PhaseActions<
           Parallel::Phase::Evolve,
           tmpl::push_back<gp::step_actions,
@@ -759,10 +765,18 @@ void emplace_element(
        Scalar<DataVector>{eta}, Scalar<DataVector>{n, 0.0},
        EventsAndDenseTriggers(std::move(events_and_dense_triggers)),
        std::optional<double>{}});
-  // Domain, Mortars, InitializeLocalOperators, SetInitialData
-  for (size_t i = 0; i < 4; ++i) {
+  // Domain, Mortars, InitializeLocalOperators, SetInitialData,
+  // InitializeBoundaryReadouts
+  for (size_t i = 0; i < 5; ++i) {
     ActionTesting::next_action<component>(runner, id);
   }
+  // None of these elements has a constraint-radiation-preserving face: the
+  // boundary readouts and their buffers have no points.
+  CHECK_FALSE(get_tag<gp::Tags::BoundaryReadoutFace>(*runner, id).has_value());
+  CHECK(get_tag<gp::Tags::BoundaryReadouts>(*runner, id)
+            .number_of_grid_points() == 0);
+  CHECK(get_tag<gp::Tags::BoundaryExteriorState>(*runner, id)
+            .number_of_grid_points() == 0);
   // Exercise the production initial-data action, including clearing the
   // stored gradients and assigning every physical field on bricks and wedges.
   const auto& vars = get_tag<variables_tag>(*runner, id);
@@ -939,6 +953,18 @@ void test_step_actions(const bool damped) {
   }
   const Targets volume_targets = get_tag<targets_tag>(runner, id);
 
+  {
+    INFO("PrepareBoundaryReadouts does nothing without a readout face");
+    const Vars before = get_tag<variables_tag>(runner, id);
+    next();
+    CHECK(get_tag<variables_tag>(runner, id) == before);
+    CHECK(get_tag<targets_tag>(runner, id) == volume_targets);
+    CHECK(get_tag<gp::Tags::BoundaryReadouts>(runner, id)
+              .number_of_grid_points() == 0);
+    CHECK_FALSE(get_tag<gp::Tags::BoundaryExteriorStateTimeStepId>(runner, id)
+                    .has_value());
+  }
+
   const TimeStepId time_step_id = get_tag<::Tags::TimeStepId>(runner, id);
   {
     INFO("ComputeTimeDerivative: the single exchange, no generic volume terms");
@@ -1037,6 +1063,16 @@ void test_step_actions(const bool damped) {
     }
   }
 
+  {
+    INFO("ComputeBoundaryReadoutTimeDerivative leaves the volume rates");
+    const DtVars rates = get_tag<dt_variables_tag>(runner, id);
+    next();
+    CHECK(get_tag<dt_variables_tag>(runner, id) == rates);
+    CHECK(get_tag<db::add_tag_prefix<::Tags::dt, gp::Tags::BoundaryReadouts>>(
+              runner, id)
+              .number_of_grid_points() == 0);
+  }
+
   // The remaining actions of a step, checked on three consecutive steps: the
   // first uses the non-monotonic self-start history, the third the mature
   // equally spaced history.
@@ -1044,9 +1080,10 @@ void test_step_actions(const bool damped) {
   for (size_t step_number = 0; step_number < 3; ++step_number) {
     CAPTURE(step_number);
     if (step_number > 0) {
-      // ComputeVolumeTargets, ComputeTimeDerivative, ApplyBoundaryCorrections,
-      // FinalizeTimeDerivative
-      for (size_t i = 0; i < 4; ++i) {
+      // ComputeVolumeTargets, PrepareBoundaryReadouts, ComputeTimeDerivative,
+      // ApplyBoundaryCorrections, FinalizeTimeDerivative,
+      // ComputeBoundaryReadoutTimeDerivative
+      for (size_t i = 0; i < 6; ++i) {
         next();
       }
     }
@@ -1067,6 +1104,10 @@ void test_step_actions(const bool damped) {
     for (size_t entry = 0; entry < history.size(); ++entry) {
       check_gradient_rates_zero(history[entry].derivative);
     }
+    // The (empty) boundary readouts are recorded with the volume.
+    CHECK(get_tag<::Tags::HistoryEvolvedVariables<gp::Tags::BoundaryReadouts>>(
+              runner, id)
+              .size() == order);
 
     // RunEventsAndDenseTriggers observes the dense output of the physical
     // fields at the trigger time and restores the state and time.
@@ -1212,7 +1253,9 @@ std::vector<DtPhysicalVars> finalized_rates(
     runner->force_next_action_to_be<
         component, ::Actions::MutateApply<gp::ComputeVolumeTargets>>(ids[e]);
   }
-  for (size_t i = 0; i < 4; ++i) {
+  // ComputeVolumeTargets, PrepareBoundaryReadouts, ComputeTimeDerivative,
+  // ApplyBoundaryCorrections, FinalizeTimeDerivative
+  for (size_t i = 0; i < 5; ++i) {
     for (const auto& id : ids) {
       CAPTURE(i);
       CAPTURE(id);
@@ -1516,6 +1559,8 @@ void test_external_lift_isolation(const gsl::not_null<std::mt19937*> gen) {
         make_not_null(&box));
     runner.force_next_action_to_be<
         component, ::Actions::MutateApply<gp::ComputeVolumeTargets>>(id);
+    // ComputeVolumeTargets, PrepareBoundaryReadouts
+    ActionTesting::next_action<component>(make_not_null(&runner), id);
     ActionTesting::next_action<component>(make_not_null(&runner), id);
   }
   for (const auto& id : ids) {
@@ -1885,8 +1930,9 @@ void test_hook_invocation_conforming(const gsl::not_null<std::mt19937*> gen) {
       runner.force_next_action_to_be<
           component, ::Actions::MutateApply<gp::ComputeVolumeTargets>>(ids[e]);
     }
-    // ComputeVolumeTargets and ComputeTimeDerivative on all elements.
-    for (size_t i = 0; i < 2; ++i) {
+    // ComputeVolumeTargets, PrepareBoundaryReadouts and ComputeTimeDerivative
+    // on all elements.
+    for (size_t i = 0; i < 3; ++i) {
       for (const auto& id : ids) {
         REQUIRE(ActionTesting::next_action_if_ready<component>(
             make_not_null(&runner), id));

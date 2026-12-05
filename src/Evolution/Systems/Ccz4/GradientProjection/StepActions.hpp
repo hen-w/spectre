@@ -7,6 +7,7 @@
 #include "Evolution/DiscontinuousGalerkin/Actions/ApplyBoundaryCorrections.hpp"
 #include "Evolution/DiscontinuousGalerkin/Actions/AuxiliaryGhostData.hpp"
 #include "Evolution/DiscontinuousGalerkin/Actions/ComputeTimeDerivative.hpp"
+#include "Evolution/Systems/Ccz4/GradientProjection/BoundaryReadoutActions.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/Filter.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/FinalizeTimeDerivative.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/System.hpp"
@@ -23,14 +24,17 @@ namespace detail {
 template <typename SendAuxiliaryGhostData, typename DrainAuxiliaryGhostData>
 using step_actions = tmpl::flatten<tmpl::list<
     SendAuxiliaryGhostData, ::Actions::MutateApply<ComputeVolumeTargets>,
+    ::Actions::MutateApply<PrepareBoundaryReadouts>,
     evolution::dg::Actions::ComputeTimeDerivative<3, System, AllStepChoosers,
                                                   false, false>,
     evolution::dg::Actions::ApplyBoundaryCorrectionsToTimeDerivative<3, false>,
     DrainAuxiliaryGhostData, ::Actions::MutateApply<FinalizeTimeDerivative>,
-    ::Actions::MutateApply<RecordTimeStepperData<System>>,
-    evolution::Actions::RunEventsAndDenseTriggers<tmpl::list<>>,
-    ::Actions::MutateApply<UpdateU<System, false>>,
-    ::Actions::MutateApply<CleanHistory<System>>,
+    ::Actions::MutateApply<ComputeBoundaryReadoutTimeDerivative>,
+    ::Actions::MutateApply<RecordTimeStepperData<SystemWithBoundaryReadouts>>,
+    evolution::Actions::RunEventsAndDenseTriggers<
+        tmpl::list<>, tmpl::list<Tags::BoundaryReadouts>>,
+    ::Actions::MutateApply<UpdateU<SystemWithBoundaryReadouts, false>>,
+    ::Actions::MutateApply<CleanHistory<SystemWithBoundaryReadouts>>,
     ::Actions::MutateApply<EnforceAlgebraicConstraints>>>;
 }  // namespace detail
 
@@ -43,19 +47,26 @@ using step_actions = tmpl::flatten<tmpl::list<
  *    the scheme applied just before the right-hand side it feeds), evaluates
  *    the volume targets into `Tags::RhsTargets` and zeroes the time
  *    derivatives.
- * 2. `ComputeTimeDerivative` (which skips its generic volume terms) applies
+ * 2. `PrepareBoundaryReadouts` projects the boundary readouts of a
+ *    `BoundaryConditions::ConstraintRadiationPreserving` face in place and
+ *    forms its exterior state from them and the interior trace of step 1.
+ * 3. `ComputeTimeDerivative` (which skips its generic volume terms) applies
  *    the external boundary conditions and sends the packaged chart fields:
  *    the single DG exchange of the right-hand side.
- * 3. `ApplyBoundaryCorrectionsToTimeDerivative` receives the neighbor data and
+ * 4. `ApplyBoundaryCorrectionsToTimeDerivative` receives the neighbor data and
  *    lifts the target corrections and the internal value-jump input into
  *    `Tags::RhsTargets`.
- * 4. `FinalizeTimeDerivative` fits the potential rates, applies the
+ * 5. `FinalizeTimeDerivative` fits the potential rates, applies the
  *    compatibility correction and writes the physical rates.
- * 5. `RecordTimeStepperData` records the state and the finalized rates in the
- *    history. Adams-Bashforth restarts from the recorded state, so the state
- *    must not change between here and `UpdateU`; dense observations restore it.
- * 6. `UpdateU` and `CleanHistory` advance the state.
- * 7. `EnforceAlgebraicConstraints` projects the advanced physical state onto
+ * 6. `ComputeBoundaryReadoutTimeDerivative` computes the time derivatives of
+ *    the boundary readouts from the fitted potential rates.
+ * 7. `RecordTimeStepperData` records the state and the finalized rates of the
+ *    volume variables and the boundary readouts (`SystemWithBoundaryReadouts`)
+ *    in their histories. Adams-Bashforth restarts from the recorded state, so
+ *    the state must not change between here and `UpdateU`; dense
+ *    observations restore it.
+ * 8. `UpdateU` and `CleanHistory` advance both groups.
+ * 9. `EnforceAlgebraicConstraints` projects the advanced physical state onto
  *    the algebraic-constraint surface without modifying the history.
  *
  * Only global time stepping is supported.

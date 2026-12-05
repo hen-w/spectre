@@ -449,13 +449,13 @@ void test_normalization_conversion(const std::vector<Case>& all_cases,
   }
 }
 
-// Approaching a collision of two speeds of the same sign, |A_n| stays smooth
-// but the characteristic transform becomes singular: the analytic |A_n| loses
-// accuracy like (machine epsilon) / delta, delta the relative speed gap.
+// Compare the full |A_n| with ordered Schur, including when individual
+// characteristic fields with the same sign cannot be separated.
 void test_near_collisions(const double f) {
   const std::array<double, 3> oblique{{0.3, -0.5, 0.8}};
-  for (const bool flat : {true, false}) {
-    CAPTURE(flat);
+  for (const double v : {0.0, 0.18, -0.18}) {
+    CAPTURE(v);
+    const bool flat = v == 0.0;
     gp::PotentialVector u{};
     const double phi = flat ? 1.0 : 0.9;
     if (not flat) {
@@ -469,14 +469,24 @@ void test_near_collisions(const double f) {
         flat ? std::array<double, 3>{{1.0, 0.0, 0.0}} : oblique;
     const gp::LogMetricChart chart{
         gp::stf_decode(&u[gp::PotentialIndex::log_metric])};
-    for (const double delta : {1.0e-4, 1.0e-6, 1.0e-8}) {
+    double norm_squared = 0.0;
+    for (size_t i = 0; i < 3; ++i) {
+      for (size_t j = 0; j < 3; ++j) {
+        norm_squared += gsl::at(normal, i) * chart.inverse_metric()(i, j) *
+                        gsl::at(normal, j);
+      }
+    }
+    u[gp::PotentialIndex::shift] = v * std::sqrt(norm_squared) / normal[0];
+    // In units of |N|, the light and lapse branches have speeds v +/- c.
+    // Match the positive shift branch at v>0 and the negative one at v<0.
+    const double collision_speed =
+        std::sqrt(0.25 * square(v) + 4.0 * f / 3.0) - 0.5 * std::abs(v);
+    for (const double delta : {1.0e-4, -1.0e-6, 1.0e-8, 0.0}) {
       CAPTURE(delta);
-      // alpha phi = sqrt(4 f/3): longitudinal shift and light speeds;
-      // phi sqrt(2 alpha) = sqrt(4 f/3): longitudinal shift and 1+log speeds.
-      const double longitudinal_speed = std::sqrt(4.0 * f / 3.0);
+      // c = alpha phi for light, and c = phi sqrt(2 alpha) for lapse.
+      const double speed_over_phi = collision_speed * (1.0 + delta) / phi;
       for (const double lapse :
-           {longitudinal_speed * (1.0 + delta) / phi,
-            0.5 * square(longitudinal_speed * (1.0 + delta) / phi)}) {
+           {speed_over_phi, 0.5 * square(speed_over_phi)}) {
         CAPTURE(lapse);
         u[gp::PotentialIndex::lapse] = lapse;
         const Square actual =
@@ -489,7 +499,7 @@ void test_near_collisions(const double f) {
             module, "absolute_normal_matrix_schur", to_data_vector(u),
             to_data_vector(normal), f));
         CHECK(max_abs_difference(actual, schur_reference) <
-              std::max(1.0e-12, 1.0e-14 / delta) * max_abs(actual));
+              5.0e-13 * max_abs(actual));
       }
     }
   }

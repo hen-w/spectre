@@ -4,8 +4,12 @@
 set(LIBRARY "Test_Ccz4GradientProjection")
 
 set(LIBRARY_SOURCES
+  BoundaryConditions/Test_ConstraintRadiationPreserving.cpp
   BoundaryConditions/Test_DirichletAnalytic.cpp
   BoundaryCorrections/Test_UpwindGradientProjection.cpp
+  Test_BoundaryReadoutActions.cpp
+  Test_BoundaryReadoutFace.cpp
+  Test_BoundaryReadouts.cpp
   Test_Chart.cpp
   Test_AnalyticReference.cpp
   Test_ErrorControl.cpp

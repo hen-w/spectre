@@ -6,13 +6,29 @@
 #include <complex>
 
 #include "DataStructures/ComplexDataVector.hpp"
+#include "DataStructures/DataBox/Tag.hpp"
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/MathWrapper.hpp"
+#include "DataStructures/Tensor/Tensor.hpp"
+#include "DataStructures/Variables.hpp"
 #include "Helpers/DataStructures/MathWrapper.hpp"
 #include "Utilities/StdArrayHelpers.hpp"
 #include "Utilities/TMPL.hpp"
 
 namespace {
+struct ScalarTag : db::SimpleTag {
+  using type = Scalar<DataVector>;
+};
+
+template <typename T>
+void test_zero_sized() {
+  // There is no data to reference for zero-sized vectors (or Variables
+  // without points), but the code has to run successfully.
+  T vector{};
+  CHECK((*make_math_wrapper(vector)).size() == 0);
+  CHECK((*make_math_wrapper(make_not_null(&vector))).size() == 0);
+}
+
 template <typename T>
 void test_into_math_wrapper_type_scalar(T value) {
   const auto copy = value;
@@ -40,6 +56,10 @@ SPECTRE_TEST_CASE("Unit.Utilities.MathWrapper", "[Unit][Utilities]") {
       std::complex<double>{9.0, 10.0});
   TestHelpers::MathWrapper::test_type<std::array<double, 2>>({1.0, 2.0},
                                                              {3.0, 4.0}, 5.0);
+
+  test_zero_sized<DataVector>();
+  test_zero_sized<ComplexDataVector>();
+  test_zero_sized<Variables<tmpl::list<ScalarTag>>>();
 
   // [MathWrapper]
   double mutable_double = 1.0;

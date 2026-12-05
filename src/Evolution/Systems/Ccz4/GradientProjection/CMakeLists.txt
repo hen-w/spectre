@@ -8,8 +8,12 @@ add_spectre_library(${LIBRARY})
 spectre_target_sources(
   ${LIBRARY}
   PRIVATE
+  BoundaryConditions/BoundaryReadoutFace.cpp
+  BoundaryConditions/BoundaryReadouts.cpp
+  BoundaryConditions/ConstraintRadiationPreserving.cpp
   BoundaryConditions/DirichletAnalytic.cpp
   BoundaryCorrections/UpwindGradientProjection.cpp
+  BoundaryReadoutActions.cpp
   Chart.cpp
   Filter.cpp
   FinalizeTimeDerivative.cpp
@@ -28,8 +32,12 @@ spectre_target_headers(
   ${LIBRARY}
   INCLUDE_DIRECTORY ${CMAKE_SOURCE_DIR}/src
   HEADERS
+  BoundaryConditions/BoundaryReadoutFace.hpp
+  BoundaryConditions/BoundaryReadouts.hpp
+  BoundaryConditions/ConstraintRadiationPreserving.hpp
   BoundaryConditions/DirichletAnalytic.hpp
   BoundaryCorrections/UpwindGradientProjection.hpp
+  BoundaryReadoutActions.hpp
   Chart.hpp
   Filter.hpp
   FinalizeTimeDerivative.hpp
