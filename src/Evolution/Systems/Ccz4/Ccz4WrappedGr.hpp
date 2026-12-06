@@ -4,13 +4,16 @@
 #pragma once
 
 #include <cstddef>
+#include <iosfwd>
 #include <memory>
 #include <string>
+#include <type_traits>
 
 #include "DataStructures/DataBox/Prefixes.hpp"
 #include "DataStructures/TaggedTuple.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "Evolution/Systems/Ccz4/Tags.hpp"
+#include "Options/Context.hpp"
 #include "Options/String.hpp"
 #include "PointwiseFunctions/GeneralRelativity/Tags.hpp"
 #include "PointwiseFunctions/InitialDataUtilities/InitialData.hpp"
@@ -20,23 +23,59 @@
 
 /// \cond
 class DataVector;
+namespace gr::Solutions {
+class HighSpinKerrPuncture;
+}  // namespace gr::Solutions
 namespace PUP {
 class er;
 }  // namespace PUP
+namespace Options {
+class Option;
+template <typename T>
+struct create_from_yaml;
+}  // namespace Options
 /// \endcond
 
 namespace Ccz4::Solutions {
+/// Coupled initial lapse and shift for the CCZ4 Kerr puncture.
+enum class InitialGauge { AbsAnalytic, PreCollapsed };
+
+std::ostream& operator<<(std::ostream& os, InitialGauge initial_gauge);
+
 /*!
  * \brief A wrapper for general-relativity analytic solutions that loads
  * the analytic solution and then adds a function that returns
  * any combination of the Ccz4 evolution variables.
  * Specifically, see `Ccz4::fd::System`.
+ *
+ * For the Kerr puncture, `InitialGauge: AbsAnalytic` uses the
+ * absolute Killing lapse and analytic shift. Its logarithmic lapse gradient
+ * is undefined exactly at the throat. `PreCollapsed` sets the lapse to the
+ * CCZ4 conformal factor \f$(\det\gamma_{ij})^{-1/6}\f$ and sets the shift
+ * and auxiliary shift to zero. Both choices preserve the initial spatial
+ * metric and extrinsic curvature.
  */
 template <typename SolutionType>
 class Ccz4WrappedGr : public virtual evolution::initial_data::InitialData,
                       public SolutionType {
  public:
+  /// Whether the wrapper takes the `InitialGauge` option
+  static constexpr bool has_initial_gauge_option =
+      std::is_same_v<SolutionType, gr::Solutions::HighSpinKerrPuncture>;
+
   using SolutionType::SolutionType;
+
+  // A template so that the explicit instantiations of the other wrapped
+  // solutions do not instantiate it
+  /// Construct the wrapped `gr::Solutions::HighSpinKerrPuncture` with the
+  /// given initial gauge
+  template <typename Solution = SolutionType>
+  Ccz4WrappedGr(const double mass, const double dimensionless_spin,
+                const Ccz4::Solutions::InitialGauge initial_gauge,
+                const Options::Context& context = {})
+    requires has_initial_gauge_option
+      : SolutionType(mass, dimensionless_spin, context),
+        initial_gauge_(initial_gauge) {}
 
   Ccz4WrappedGr() = default;
   Ccz4WrappedGr(const Ccz4WrappedGr& /*rhs*/) = default;
@@ -59,7 +98,17 @@ class Ccz4WrappedGr : public virtual evolution::initial_data::InitialData,
   static constexpr size_t volume_dim = SolutionType::volume_dim;
   static_assert(volume_dim == 3,
                 "Ccz4 evolution system has only been implemented in 3D!");
-  using options = typename SolutionType::options;
+  /// The initial lapse and shift, see `Ccz4::Solutions::InitialGauge`
+  struct InitialGauge {
+    using type = Ccz4::Solutions::InitialGauge;
+    static constexpr Options::String help = {
+        "AbsAnalytic uses the absolute analytic lapse and analytic shift. "
+        "PreCollapsed uses the CCZ4 conformal factor and zero shift."};
+  };
+  using options = tmpl::conditional_t<
+      has_initial_gauge_option,
+      tmpl::push_back<typename SolutionType::options, InitialGauge>,
+      typename SolutionType::options>;
   static constexpr Options::String help = SolutionType::help;
   static std::string name() {
     return "Ccz4(" + pretty_type::name<SolutionType>() + ")";
@@ -112,10 +161,7 @@ class Ccz4WrappedGr : public virtual evolution::initial_data::InitialData,
   tuples::TaggedTuple<Tags...> variables(
       const tnsr::I<DataVector, volume_dim>& x, const double t,
       tmpl::list<Tags...> /*meta*/) const {
-    // Get the underlying solution's variables using the solution's tags list,
-    // store in IntermediateVariables
-    const IntermediateVars& intermediate_vars = SolutionType::variables(
-        x, t, typename SolutionType::template tags<DataVector>{});
+    const IntermediateVars intermediate_vars = make_intermediate_vars(x, t);
 
     return {
         get<Tags>(variables(x, t, tmpl::list<Tags>{}, intermediate_vars))...};
@@ -125,8 +171,7 @@ class Ccz4WrappedGr : public virtual evolution::initial_data::InitialData,
   tuples::TaggedTuple<Tag> variables(const tnsr::I<DataVector, volume_dim>& x,
                                      const double t,
                                      tmpl::list<Tag> /*meta*/) const {
-    const IntermediateVars& intermediate_vars = SolutionType::variables(
-        x, t, typename SolutionType::template tags<DataVector>{});
+    const IntermediateVars intermediate_vars = make_intermediate_vars(x, t);
     return {get<Tag>(variables(x, t, tmpl::list<Tag>{}, intermediate_vars))};
   }
 
@@ -136,10 +181,7 @@ class Ccz4WrappedGr : public virtual evolution::initial_data::InitialData,
   tuples::TaggedTuple<Tags...> variables(
       const tnsr::I<DataVector, volume_dim>& x,
       tmpl::list<Tags...> /*meta*/) const {
-    // Get the underlying solution's variables using the solution's tags list,
-    // store in IntermediateVariables
-    const IntermediateVars intermediate_vars = SolutionType::variables(
-        x, typename SolutionType::template tags<DataVector>{});
+    const IntermediateVars intermediate_vars = make_intermediate_vars(x);
 
     return {get<Tags>(variables(x, tmpl::list<Tags>{}, intermediate_vars))...};
   }
@@ -147,23 +189,34 @@ class Ccz4WrappedGr : public virtual evolution::initial_data::InitialData,
   template <typename Tag>
   tuples::TaggedTuple<Tag> variables(const tnsr::I<DataVector, volume_dim>& x,
                                      tmpl::list<Tag> /*meta*/) const {
-    const IntermediateVars intermediate_vars = SolutionType::variables(
-        x, typename SolutionType::template tags<DataVector>{});
+    const IntermediateVars intermediate_vars = make_intermediate_vars(x);
     return {get<Tag>(variables(x, tmpl::list<Tag>{}, intermediate_vars))};
   }
 
   // NOLINTNEXTLINE(google-runtime-references)
   void pup(PUP::er& p) override;
 
+  Ccz4::Solutions::InitialGauge initial_gauge() const { return initial_gauge_; }
+
  private:
-  // Preprocessor logic to avoid declaring variables() functions for
-  // tags other than the thirteen the wrapper adds (i.e., other than
-  // Ccz4::Tags::ConformalMetric, Ccz4::Tags::ConformalFactor,
-  // Ccz4:Tags::ATilde, gr::Tags::TraceExtrinsicCurvature,
-  // Ccz4::Tags::Theta, Ccz4::Tags::GammaHat, Ccz4::Tags::AuxiliaryShiftB,
-  // DerivConformalMetric, DerivConformalFactor,
-  // Ccz4::Tags::FieldA, Ccz4::Tags::FieldB, Ccz4::Tags::FieldD,
-  // and Ccz4::Tags::FieldP)
+  template <typename... OptionalTime>
+  IntermediateVars make_intermediate_vars(
+      const tnsr::I<DataVector, volume_dim>& x, OptionalTime... time) const {
+    auto vars = SolutionType::variables(
+        x, time..., typename SolutionType::template tags<DataVector>{});
+    if constexpr (has_initial_gauge_option) {
+      apply_initial_gauge(x, vars);
+    }
+    return vars;
+  }
+
+  void apply_initial_gauge(const tnsr::I<DataVector, volume_dim>& x,
+                           IntermediateVars& vars) const;
+
+  // The generic overloads below pass the wrapped solution's tags through
+  // from the IntermediateVars; the explicit overloads compute the tags the
+  // wrapper adds (the CCZ4 variables, their first-order fields, and the
+  // boundary fields).
   using TagShift = gr::Tags::Shift<DataVector, volume_dim>;
   using TagSpatialMetric = gr::Tags::SpatialMetric<DataVector, volume_dim>;
   using TagInverseSpatialMetric =
@@ -425,6 +478,10 @@ class Ccz4WrappedGr : public virtual evolution::initial_data::InitialData,
         x, tmpl::list<Ccz4::Tags::BoundaryShift<DataVector, volume_dim>>{},
         intermediate_vars);
   }
+
+  // Can only differ from AbsAnalytic if has_initial_gauge_option
+  Ccz4::Solutions::InitialGauge initial_gauge_{
+      Ccz4::Solutions::InitialGauge::AbsAnalytic};
 };
 
 template <typename SolutionType>
@@ -438,3 +495,16 @@ bool operator!=(const Ccz4WrappedGr<SolutionType>& lhs,
 template <typename SolutionType>
 Ccz4WrappedGr(SolutionType solution) -> Ccz4WrappedGr<SolutionType>;
 }  // namespace Ccz4::Solutions
+
+template <>
+struct Options::create_from_yaml<Ccz4::Solutions::InitialGauge> {
+  template <typename Metavariables>
+  static Ccz4::Solutions::InitialGauge create(const Options::Option& options) {
+    return create<void>(options);
+  }
+};
+
+template <>
+Ccz4::Solutions::InitialGauge
+Options::create_from_yaml<Ccz4::Solutions::InitialGauge>::create<void>(
+    const Options::Option& options);

@@ -5,6 +5,9 @@
 
 #include "Evolution/Systems/Ccz4/Ccz4WrappedGr.hpp"
 
+#include <pup.h>
+#include <pup_stl.h>
+
 #include "DataStructures/DataBox/Prefixes.hpp"
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/Tensor/EagerMath/Trace.hpp"
@@ -446,6 +449,11 @@ template <typename SolutionType>
 void Ccz4WrappedGr<SolutionType>::pup(PUP::er& p) {
   InitialData::pup(p);
   SolutionType::pup(p);
+  // Only serialized where it can differ from the default, which keeps the
+  // serialization of the other wrapped solutions unchanged
+  if constexpr (has_initial_gauge_option) {
+    p | initial_gauge_;
+  }
 }
 
 template <typename SolutionType>
@@ -455,7 +463,8 @@ template <typename SolutionType>
 bool operator==(const Ccz4WrappedGr<SolutionType>& lhs,
                 const Ccz4WrappedGr<SolutionType>& rhs) {
   return static_cast<const SolutionType&>(lhs) ==
-         static_cast<const SolutionType&>(rhs);
+             static_cast<const SolutionType&>(rhs) and
+         lhs.initial_gauge() == rhs.initial_gauge();
 }
 
 template <typename SolutionType>
