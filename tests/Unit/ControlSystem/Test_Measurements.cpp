@@ -351,6 +351,7 @@ SPECTRE_TEST_CASE("Unit.ControlSystem.FindTwoCenters",
       std::vector<double>{},
       domain::CoordinateMaps::Distribution::Linear,
       90.0,
+      false,
       time_dep_opts};
 
   using MockRuntimeSystem = ActionTesting::MockRuntimeSystem<Metavariables>;

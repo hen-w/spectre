@@ -78,6 +78,48 @@ class TestBinaryCompactObject(unittest.TestCase):
             binary_compact_object_no_time_dependence,
         )
 
+    def test_wavezone_basis(self):
+        arguments = [
+            0.5,
+            2.0,
+            5.0,
+            True,
+            True,
+            0.5,
+            2.0,
+            -5.0,
+            True,
+            True,
+            [0.1, 0.2],
+            50.0,
+            600.0,
+            1.2,
+            0,
+            6,
+            True,
+            [],
+            120.0,
+            None,
+        ]
+        # A positional call in the argument order that predates the option
+        # keeps the wedge wavezone: 24 object blocks, 10 envelope and 10
+        # outer-shell wedges.
+        positional = BinaryCompactObject(*arguments)
+        wedges = BinaryCompactObject(
+            *arguments, spherical_harmonics_in_wavezone=False
+        )
+        self.assertEqual(len(positional.block_names()), 44)
+        self.assertEqual(positional.block_names(), wedges.block_names())
+        self.assertIn("OuterShell0UpperZLeft", wedges.block_names())
+        # The spherical-harmonic wavezone is a single outer-shell block (the
+        # creator requires L >= 6).
+        harmonic = BinaryCompactObject(
+            *arguments, spherical_harmonics_in_wavezone=True
+        )
+        self.assertEqual(len(harmonic.block_names()), 35)
+        self.assertEqual(harmonic.block_names()[-1], "OuterShell0")
+        self.assertEqual(harmonic.block_names()[:34], wedges.block_names()[:34])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

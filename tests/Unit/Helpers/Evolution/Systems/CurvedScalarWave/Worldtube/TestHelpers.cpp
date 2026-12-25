@@ -57,6 +57,7 @@ std::unique_ptr<DomainCreator<3>> worldtube_binary_compact_object(
       "    RadialPartitioning: []\n"
       "    RadialDistribution: Linear\n"
       "    OpeningAngle: 90.0\n"
+      "    UseSphericalHarmonics: false\n"
       "    BoundaryCondition:\n"
       "      None\n"
       "  InitialRefinement: 0\n"

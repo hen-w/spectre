@@ -39,6 +39,162 @@
 #include "Utilities/TypeTraits/RemoveReferenceWrapper.hpp"
 
 namespace domain::CoordinateMaps::TimeDependent {
+namespace {
+// Rotation matrix, scale factors and translation together with their time
+// derivatives up to `number_of_derivatives`. Absent functions of time give the
+// identity rotation, unit scales and zero translation and are not accessed.
+template <size_t Dim>
+struct Motion {
+  std::array<Matrix, 3> rotation{};
+  // [derivative order][0 for the inner scale a, 1 for the outer scale b]
+  std::array<std::array<double, 2>, 3> scales{};
+  std::array<DataVector, 3> translation{};
+};
+
+template <size_t Dim>
+Motion<Dim> motion(
+    const std::optional<std::string>& scale_a_name,
+    const std::optional<std::string>& scale_b_name,
+    const std::optional<std::string>& rotation_name,
+    const std::optional<std::string>& translation_name, const double time,
+    const std::unordered_map<
+        std::string, std::unique_ptr<domain::FunctionsOfTime::FunctionOfTime>>&
+        functions_of_time,
+    const size_t number_of_derivatives) {
+  ASSERT(number_of_derivatives <= 2,
+         "At most two time derivatives are supported, not "
+             << number_of_derivatives);
+  Motion<Dim> result{};
+  for (size_t d = 0; d < 3; ++d) {
+    gsl::at(result.rotation, d) = Matrix{Dim, Dim, 0.0};
+    gsl::at(result.scales, d) = {{0.0, 0.0}};
+    gsl::at(result.translation, d) = DataVector{Dim, 0.0};
+  }
+  for (size_t i = 0; i < Dim; ++i) {
+    result.rotation[0](i, i) = 1.0;
+  }
+  result.scales[0] = {{1.0, 1.0}};
+
+  if (rotation_name.has_value()) {
+    const auto& rotation_f_of_t = *functions_of_time.at(*rotation_name);
+    result.rotation[0] = rotation_matrix<Dim>(time, rotation_f_of_t);
+    if (number_of_derivatives > 0) {
+      result.rotation[1] = rotation_matrix_deriv<Dim>(time, rotation_f_of_t);
+    }
+    if (number_of_derivatives > 1) {
+      result.rotation[2] =
+          rotation_matrix_second_deriv<Dim>(time, rotation_f_of_t);
+    }
+  }
+  const auto scale_and_derivs =
+      [&time, &functions_of_time,
+       &number_of_derivatives](const std::string& name) {
+        const auto& f_of_t = *functions_of_time.at(name);
+        std::array<double, 3> values{{0.0, 0.0, 0.0}};
+        if (number_of_derivatives == 0) {
+          values[0] = f_of_t.func(time)[0][0];
+        } else if (number_of_derivatives == 1) {
+          const auto func_and_deriv = f_of_t.func_and_deriv(time);
+          values[0] = func_and_deriv[0][0];
+          values[1] = func_and_deriv[1][0];
+        } else {
+          const auto func_and_derivs = f_of_t.func_and_2_derivs(time);
+          for (size_t d = 0; d < 3; ++d) {
+            gsl::at(values, d) = gsl::at(func_and_derivs, d)[0];
+          }
+        }
+        return values;
+      };
+  if (scale_a_name.has_value()) {
+    ASSERT(
+        scale_b_name.has_value(),
+        "The inner expansion function of time is set but not the outer one.");
+    const auto a = scale_and_derivs(*scale_a_name);
+    const auto b = scale_and_derivs(*scale_b_name);
+    for (size_t d = 0; d < 3; ++d) {
+      gsl::at(result.scales, d) = {{gsl::at(a, d), gsl::at(b, d)}};
+    }
+  }
+  if (translation_name.has_value()) {
+    const auto& f_of_t = *functions_of_time.at(*translation_name);
+    if (number_of_derivatives == 0) {
+      result.translation[0] = f_of_t.func(time)[0];
+    } else if (number_of_derivatives == 1) {
+      auto func_and_deriv = f_of_t.func_and_deriv(time);
+      result.translation[0] = std::move(func_and_deriv[0]);
+      result.translation[1] = std::move(func_and_deriv[1]);
+    } else {
+      result.translation = f_of_t.func_and_2_derivs(time);
+    }
+    ASSERT(result.translation[0].size() == Dim,
+           "The dimension of the function of time ("
+               << result.translation[0].size()
+               << ") does not match the dimension of the map (" << Dim << ").");
+  }
+  return result;
+}
+
+// The matrix applied to the source coordinates.
+template <size_t Dim, typename T>
+std::array<tt::remove_cvref_wrap_t<T>, Dim> apply_matrix(
+    const Matrix& matrix, const std::array<T, Dim>& source_coords) {
+  std::array<tt::remove_cvref_wrap_t<T>, Dim> result{};
+  for (size_t i = 0; i < Dim; ++i) {
+    gsl::at(result, i) =
+        matrix(i, 0) * dereference_wrapper(gsl::at(source_coords, 0));
+    for (size_t j = 1; j < Dim; ++j) {
+      gsl::at(result, i) +=
+          matrix(i, j) * dereference_wrapper(gsl::at(source_coords, j));
+    }
+  }
+  return result;
+}
+
+// The transition-region scale s = A + C/r for the inner and outer values,
+// evaluated with the same endpoint-dependent formula as the map itself to
+// reduce roundoff. The scale is linear in the two values, so passing time
+// derivatives of the values gives the time derivatives of s.
+template <typename T>
+T transition_scale(const T& radius, const double inner_radius,
+                   const double outer_radius, const double inner_value,
+                   const double outer_value) {
+  T result = radius;
+  for (size_t k = 0; k < get_size(radius); ++k) {
+    const double r = get_element(radius, k);
+    if (1.0 - r / (inner_radius + outer_radius) < .5) {
+      get_element(result, k) =
+          outer_value +
+          ((outer_radius - r) * (inner_value - outer_value) * inner_radius) /
+              ((outer_radius - inner_radius) * r);
+    } else {
+      get_element(result, k) =
+          inner_value +
+          ((inner_radius - r) * (inner_value - outer_value) * outer_radius) /
+              ((outer_radius - inner_radius) * r);
+    }
+  }
+  return result;
+}
+
+// The transition-region translation factor h = (R_out - r) / (R_out - R_in),
+// evaluated as in the map.
+template <typename T>
+T transition_translation_factor(const T& radius, const double inner_radius,
+                                const double outer_radius) {
+  T result = radius;
+  for (size_t k = 0; k < get_size(radius); ++k) {
+    const double r = get_element(radius, k);
+    if (1.0 - r / (inner_radius + outer_radius) < .5) {
+      get_element(result, k) =
+          (outer_radius - r) / (outer_radius - inner_radius);
+    } else {
+      get_element(result, k) =
+          (inner_radius - r) / (outer_radius - inner_radius) + 1.0;
+    }
+  }
+  return result;
+}
+}  // namespace
 
 template <size_t Dim>
 RotScaleTrans<Dim>::RotScaleTrans(
@@ -873,6 +1029,160 @@ RotScaleTrans<Dim>::inv_jacobian(
 }
 
 template <size_t Dim>
+template <typename T>
+tnsr::Ij<tt::remove_cvref_wrap_t<T>, Dim, Frame::NoFrame>
+RotScaleTrans<Dim>::hessian_time_space(
+    const std::array<T, Dim>& source_coords, const double time,
+    const std::unordered_map<
+        std::string, std::unique_ptr<domain::FunctionsOfTime::FunctionOfTime>>&
+        functions_of_time) const {
+  using ReturnType = tt::remove_cvref_wrap_t<T>;
+  const auto data = motion<Dim>(scale_f_of_t_a_, scale_f_of_t_b_, rot_f_of_t_,
+                                trans_f_of_t_, time, functions_of_time, 1);
+  auto result = make_with_value<tnsr::Ij<ReturnType, Dim, Frame::NoFrame>>(
+      dereference_wrapper(source_coords[0]), 0.0);
+  if (region_ != BlockRegion::Transition) {
+    // Affine region: s is constant in space and h has no gradient.
+    const size_t index = region_ == BlockRegion::Inner ? 0 : 1;
+    const double scale = gsl::at(data.scales[0], index);
+    const double dt_scale = gsl::at(data.scales[1], index);
+    for (size_t i = 0; i < Dim; ++i) {
+      for (size_t j = 0; j < Dim; ++j) {
+        result.get(i, j) =
+            dt_scale * data.rotation[0](i, j) + scale * data.rotation[1](i, j);
+      }
+    }
+    return result;
+  }
+  const ReturnType radius = magnitude(source_coords);
+  const ReturnType scale =
+      transition_scale(radius, inner_radius_, outer_radius_, data.scales[0][0],
+                       data.scales[0][1]);
+  const ReturnType dt_scale =
+      transition_scale(radius, inner_radius_, outer_radius_, data.scales[1][0],
+                       data.scales[1][1]);
+  const double width = outer_radius_ - inner_radius_;
+  const double coef = inner_radius_ * outer_radius_ / width;
+  const double scale_difference =
+      coef * (data.scales[0][0] - data.scales[0][1]);
+  const double dt_scale_difference =
+      coef * (data.scales[1][0] - data.scales[1][1]);
+  const auto rotated = apply_matrix(data.rotation[0], source_coords);
+  const auto dt_rotated = apply_matrix(data.rotation[1], source_coords);
+  const ReturnType one_over_radius_cubed = 1.0 / cube(radius);
+  const ReturnType one_over_radius = 1.0 / radius;
+  for (size_t i = 0; i < Dim; ++i) {
+    // Everything multiplying xi_j in d_t s_{,j} y^i + s_{,j} d_t y^i +
+    // h_{,j} d_t T^i, with s_{,j} = -C xi_j / r^3 and h_{,j} = -xi_j / (r w).
+    const ReturnType radial_coefficient =
+        -(dt_scale_difference * gsl::at(rotated, i) +
+          scale_difference * gsl::at(dt_rotated, i)) *
+            one_over_radius_cubed -
+        data.translation[1][i] / width * one_over_radius;
+    for (size_t j = 0; j < Dim; ++j) {
+      result.get(i, j) =
+          dt_scale * data.rotation[0](i, j) + scale * data.rotation[1](i, j) +
+          radial_coefficient * dereference_wrapper(gsl::at(source_coords, j));
+    }
+  }
+  return result;
+}
+
+template <size_t Dim>
+template <typename T>
+std::array<tt::remove_cvref_wrap_t<T>, Dim>
+RotScaleTrans<Dim>::hessian_time_time(
+    const std::array<T, Dim>& source_coords, const double time,
+    const std::unordered_map<
+        std::string, std::unique_ptr<domain::FunctionsOfTime::FunctionOfTime>>&
+        functions_of_time) const {
+  using ReturnType = tt::remove_cvref_wrap_t<T>;
+  const auto data = motion<Dim>(scale_f_of_t_a_, scale_f_of_t_b_, rot_f_of_t_,
+                                trans_f_of_t_, time, functions_of_time, 2);
+  const auto rotated = apply_matrix(data.rotation[0], source_coords);
+  const auto dt_rotated = apply_matrix(data.rotation[1], source_coords);
+  const auto dt2_rotated = apply_matrix(data.rotation[2], source_coords);
+  std::array<ReturnType, Dim> result{};
+  if (region_ != BlockRegion::Transition) {
+    const size_t index = region_ == BlockRegion::Inner ? 0 : 1;
+    const double translation_factor = region_ == BlockRegion::Inner ? 1.0 : 0.0;
+    for (size_t i = 0; i < Dim; ++i) {
+      gsl::at(result, i) =
+          gsl::at(data.scales[2], index) * gsl::at(rotated, i) +
+          2.0 * gsl::at(data.scales[1], index) * gsl::at(dt_rotated, i) +
+          gsl::at(data.scales[0], index) * gsl::at(dt2_rotated, i) +
+          translation_factor * data.translation[2][i];
+    }
+    return result;
+  }
+  const ReturnType radius = magnitude(source_coords);
+  std::array<ReturnType, 3> scale{};
+  for (size_t d = 0; d < 3; ++d) {
+    gsl::at(scale, d) = transition_scale(radius, inner_radius_, outer_radius_,
+                                         gsl::at(data.scales, d)[0],
+                                         gsl::at(data.scales, d)[1]);
+  }
+  const ReturnType translation_factor =
+      transition_translation_factor(radius, inner_radius_, outer_radius_);
+  for (size_t i = 0; i < Dim; ++i) {
+    gsl::at(result, i) = scale[2] * gsl::at(rotated, i) +
+                         2.0 * scale[1] * gsl::at(dt_rotated, i) +
+                         scale[0] * gsl::at(dt2_rotated, i) +
+                         translation_factor * data.translation[2][i];
+  }
+  return result;
+}
+
+template <size_t Dim>
+template <typename T>
+tnsr::Ijj<tt::remove_cvref_wrap_t<T>, Dim, Frame::NoFrame>
+RotScaleTrans<Dim>::hessian_space_space(
+    const std::array<T, Dim>& source_coords, const double time,
+    const std::unordered_map<
+        std::string, std::unique_ptr<domain::FunctionsOfTime::FunctionOfTime>>&
+        functions_of_time) const {
+  using ReturnType = tt::remove_cvref_wrap_t<T>;
+  auto result = make_with_value<tnsr::Ijj<ReturnType, Dim, Frame::NoFrame>>(
+      dereference_wrapper(source_coords[0]), 0.0);
+  if (region_ != BlockRegion::Transition) {
+    // The inner and outer regions are affine.
+    return result;
+  }
+  const auto data = motion<Dim>(scale_f_of_t_a_, scale_f_of_t_b_, rot_f_of_t_,
+                                trans_f_of_t_, time, functions_of_time, 0);
+  const ReturnType radius = magnitude(source_coords);
+  const double width = outer_radius_ - inner_radius_;
+  const double scale_difference = inner_radius_ * outer_radius_ / width *
+                                  (data.scales[0][0] - data.scales[0][1]);
+  const auto rotated = apply_matrix(data.rotation[0], source_coords);
+  const ReturnType one_over_radius_squared = 1.0 / square(radius);
+  // s_{,jk} = C (3 xi_j xi_k / r^2 - delta_jk) / r^3, s_{,j} = -C xi_j / r^3
+  // and h_{,jk} = -(delta_jk - xi_j xi_k / r^2) / (r w).
+  const ReturnType scale_coefficient =
+      scale_difference * one_over_radius_squared / radius;
+  const ReturnType translation_coefficient = -1.0 / (width * radius);
+  for (size_t j = 0; j < Dim; ++j) {
+    const auto& xi_j = dereference_wrapper(gsl::at(source_coords, j));
+    for (size_t k = j; k < Dim; ++k) {
+      const auto& xi_k = dereference_wrapper(gsl::at(source_coords, k));
+      const ReturnType projector =
+          (j == k ? 1.0 : 0.0) - xi_j * xi_k * one_over_radius_squared;
+      const ReturnType scale_hessian =
+          scale_coefficient *
+          (2.0 * xi_j * xi_k * one_over_radius_squared - projector);
+      for (size_t i = 0; i < Dim; ++i) {
+        result.get(i, j, k) =
+            scale_hessian * gsl::at(rotated, i) -
+            scale_coefficient * (xi_j * data.rotation[0](i, k) +
+                                 xi_k * data.rotation[0](i, j)) +
+            translation_coefficient * projector * data.translation[0][i];
+      }
+    }
+  }
+  return result;
+}
+
+template <size_t Dim>
 double RotScaleTrans<Dim>::root_helper(
     const std::optional<std::array<double, 2>> roots) const {
   ASSERT(roots.has_value(), "No roots found");
@@ -977,6 +1287,29 @@ GENERATE_INSTANTIATIONS(INSTANTIATE, (2, 3))
   template tnsr::Ij<tt::remove_cvref_wrap_t<DTYPE(data)>, DIM(data),        \
                     Frame::NoFrame>                                         \
   RotScaleTrans<DIM(data)>::inv_jacobian(                                   \
+      const std::array<DTYPE(data), DIM(data)>& source_coords, double time, \
+      const std::unordered_map<                                             \
+          std::string,                                                      \
+          std::unique_ptr<domain::FunctionsOfTime::FunctionOfTime>>&        \
+          functions_of_time) const;                                         \
+  template tnsr::Ij<tt::remove_cvref_wrap_t<DTYPE(data)>, DIM(data),        \
+                    Frame::NoFrame>                                         \
+  RotScaleTrans<DIM(data)>::hessian_time_space(                             \
+      const std::array<DTYPE(data), DIM(data)>& source_coords, double time, \
+      const std::unordered_map<                                             \
+          std::string,                                                      \
+          std::unique_ptr<domain::FunctionsOfTime::FunctionOfTime>>&        \
+          functions_of_time) const;                                         \
+  template std::array<tt::remove_cvref_wrap_t<DTYPE(data)>, DIM(data)>      \
+  RotScaleTrans<DIM(data)>::hessian_time_time(                              \
+      const std::array<DTYPE(data), DIM(data)>& source_coords, double time, \
+      const std::unordered_map<                                             \
+          std::string,                                                      \
+          std::unique_ptr<domain::FunctionsOfTime::FunctionOfTime>>&        \
+          functions_of_time) const;                                         \
+  template tnsr::Ijj<tt::remove_cvref_wrap_t<DTYPE(data)>, DIM(data),       \
+                     Frame::NoFrame>                                        \
+  RotScaleTrans<DIM(data)>::hessian_space_space(                            \
       const std::array<DTYPE(data), DIM(data)>& source_coords, double time, \
       const std::unordered_map<                                             \
           std::string,                                                      \

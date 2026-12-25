@@ -5,6 +5,7 @@
 
 #include "DataStructures/DataVector.hpp"
 #include "Domain/FunctionsOfTime/FunctionOfTime.hpp"
+#include "Utilities/ConstantExpressions.hpp"
 #include "Utilities/Gsl.hpp"
 
 namespace {
@@ -80,6 +81,45 @@ Matrix rotation_matrix_deriv(
   return rotation_matrix_deriv;
 }
 
+template <size_t Dim>
+Matrix rotation_matrix_second_deriv(
+    const double t, const domain::FunctionsOfTime::FunctionOfTime& fot) {
+  static_assert(
+      Dim == 2 or Dim == 3,
+      "Rotation matrices can only be constructed in 2 or 3 dimensions.");
+  Matrix rotation_matrix_second_deriv{Dim, Dim, 0.0};
+
+  if constexpr (Dim == 2) {
+    const std::array<DataVector, 3> angle_and_derivs = fot.func_and_2_derivs(t);
+    const double rotation_angle = angle_and_derivs[0][0];
+    const double angular_velocity = angle_and_derivs[1][0];
+    const double angular_acceleration = angle_and_derivs[2][0];
+    const double cos_angle = cos(rotation_angle);
+    const double sin_angle = sin(rotation_angle);
+    // (angular_acceleration * S - angular_velocity^2 * 1) * R with the
+    // generator S = ((0, -1), (1, 0)).
+    const double omega_squared = square(angular_velocity);
+    rotation_matrix_second_deriv(0, 0) =
+        -angular_acceleration * sin_angle - omega_squared * cos_angle;
+    rotation_matrix_second_deriv(0, 1) =
+        -angular_acceleration * cos_angle + omega_squared * sin_angle;
+    rotation_matrix_second_deriv(1, 0) =
+        angular_acceleration * cos_angle - omega_squared * sin_angle;
+    rotation_matrix_second_deriv(1, 1) =
+        -angular_acceleration * sin_angle - omega_squared * cos_angle;
+  } else {
+    const std::array<DataVector, 3> quat_and_derivs = fot.func_and_2_derivs(t);
+    add_bilinear_term(make_not_null(&rotation_matrix_second_deriv),
+                      quat_and_derivs[2], quat_and_derivs[0]);
+    add_bilinear_term(make_not_null(&rotation_matrix_second_deriv),
+                      quat_and_derivs[1], quat_and_derivs[1], 2.0);
+    add_bilinear_term(make_not_null(&rotation_matrix_second_deriv),
+                      quat_and_derivs[0], quat_and_derivs[2]);
+  }
+
+  return rotation_matrix_second_deriv;
+}
+
 template Matrix rotation_matrix<2>(
     const double, const domain::FunctionsOfTime::FunctionOfTime&);
 template Matrix rotation_matrix<3>(
@@ -87,4 +127,8 @@ template Matrix rotation_matrix<3>(
 template Matrix rotation_matrix_deriv<2>(
     const double, const domain::FunctionsOfTime::FunctionOfTime&);
 template Matrix rotation_matrix_deriv<3>(
+    const double, const domain::FunctionsOfTime::FunctionOfTime&);
+template Matrix rotation_matrix_second_deriv<2>(
+    const double, const domain::FunctionsOfTime::FunctionOfTime&);
+template Matrix rotation_matrix_second_deriv<3>(
     const double, const domain::FunctionsOfTime::FunctionOfTime&);

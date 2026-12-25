@@ -1121,14 +1121,10 @@ Domain<3> create_serialized_domain() {
   const ExpandOverBlocks<std::array<size_t, 3>> expand_over_blocks{
       block_names, block_groups};
 
-  using BCO = creators::BinaryCompactObject<false>;
-
-  const BCO::InitialRefinement::type initial_refinement_variant{1_st};
-  const BCO::InitialGridPoints::type initial_grid_points_variant{3_st};
-  std::vector<std::array<size_t, 3>> initial_refinement =
-      std::visit(expand_over_blocks, initial_refinement_variant);
-  std::vector<std::array<size_t, 3>> initial_grid_points =
-      std::visit(expand_over_blocks, initial_grid_points_variant);
+  const std::vector<std::array<size_t, 3>> initial_refinement =
+      expand_over_blocks(1_st);
+  const std::vector<std::array<size_t, 3>> initial_grid_points =
+      expand_over_blocks(3_st);
 
   const std::vector<CoordinateMaps::Distribution> radial_distribution{
       CoordinateMaps::Distribution::Logarithmic};

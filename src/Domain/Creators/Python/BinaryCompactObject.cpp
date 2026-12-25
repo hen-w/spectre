@@ -35,7 +35,8 @@ void bind_binary_compact_object(py::module& m) {
                   const std::vector<double>& radial_partitioning_outer_shell,
                   const double opening_angle_in_degrees,
                   std::optional<bco::TimeDependentMapOptions<false>>
-                      time_dependent_options) {
+                      time_dependent_options,
+                  const bool spherical_harmonics_in_wavezone) {
                  return domain::creators::BinaryCompactObject<false>{
                      domain::creators::BinaryCompactObject<false>::Object{
                          inner_radius_object_a, outer_radius_object_a,
@@ -54,6 +55,7 @@ void bind_binary_compact_object(py::module& m) {
                      radial_partitioning_outer_shell,
                      domain::CoordinateMaps::Distribution::Linear,
                      opening_angle_in_degrees,
+                     spherical_harmonics_in_wavezone,
                      std::move(time_dependent_options)};
                }),
            py::arg("inner_radius_a"), py::arg("outer_radius_a"),
@@ -67,6 +69,8 @@ void bind_binary_compact_object(py::module& m) {
            py::arg("use_equiangular_map"),
            py::arg("radial_partitioning_outer_shell") = std::vector<double>{},
            py::arg("opening_angle_in_degrees") = 120,
-           py::arg("time_dependent_options"));
+           py::arg("time_dependent_options"),
+           // Last, so that existing positional calls keep their meaning.
+           py::arg("spherical_harmonics_in_wavezone") = false);
 }
 }  // namespace domain::creators::py_bindings

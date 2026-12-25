@@ -5,12 +5,16 @@
 
 #include <array>
 #include <cmath>
+#include <cstddef>
 
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/Matrix.hpp"
 #include "Domain/CoordinateMaps/TimeDependent/RotationMatrixHelpers.hpp"
 #include "Domain/FunctionsOfTime/PiecewisePolynomial.hpp"
 #include "Domain/FunctionsOfTime/QuaternionFunctionOfTime.hpp"
+#include "Framework/TestHelpers.hpp"
+#include "Utilities/ConstantExpressions.hpp"
+#include "Utilities/Gsl.hpp"
 
 namespace {
 void check_rotation_matrix_helpers_3d(
@@ -151,10 +155,98 @@ void test_rotation_matrix_helpers_3d() {
   }
 }
 
+// The second derivative against finite differences of the first derivative,
+// with angular acceleration and its time derivative, and in 2D against
+// (theta'' S - theta'^2 1) R.
+void test_rotation_matrix_second_deriv() {
+  const double initial_time = 0.0;
+  const double time = 0.7;
+  const auto check_against_finite_differences =
+      [&time]<size_t Dim>(const domain::FunctionsOfTime::FunctionOfTime& f_of_t,
+                          const double tolerance) {
+        const Matrix second_deriv =
+            rotation_matrix_second_deriv<Dim>(time, f_of_t);
+        const auto first_deriv = [&f_of_t](const std::array<double, 1>& t) {
+          const Matrix deriv = rotation_matrix_deriv<Dim>(t[0], f_of_t);
+          std::array<double, Dim * Dim> result{};
+          for (size_t i = 0; i < Dim; ++i) {
+            for (size_t j = 0; j < Dim; ++j) {
+              gsl::at(result, i * Dim + j) = deriv(i, j);
+            }
+          }
+          return result;
+        };
+        const auto numerical = numerical_derivative(
+            first_deriv, std::array<double, 1>{{time}}, 0, 1.0e-4);
+        Approx custom_approx = Approx::custom().epsilon(tolerance).scale(1.0);
+        for (size_t i = 0; i < Dim; ++i) {
+          for (size_t j = 0; j < Dim; ++j) {
+            CHECK(second_deriv(i, j) ==
+                  custom_approx(gsl::at(numerical, i * Dim + j)));
+          }
+        }
+      };
+  {
+    INFO("Dim = 2");
+    const domain::FunctionsOfTime::PiecewisePolynomial<3> angle(
+        initial_time, std::array<DataVector, 4>{{{0.3}, {1.2}, {-0.8}, {0.5}}},
+        initial_time + 5.0);
+    check_against_finite_differences.operator()<2>(angle, 1.0e-10);
+    const auto angle_and_derivs = angle.func_and_2_derivs(time);
+    const double theta = angle_and_derivs[0][0];
+    const double omega = angle_and_derivs[1][0];
+    const double alpha = angle_and_derivs[2][0];
+    const Matrix rotation{{cos(theta), -sin(theta)}, {sin(theta), cos(theta)}};
+    const Matrix generator{{0.0, -1.0}, {1.0, 0.0}};
+    Matrix expected{2, 2, 0.0};
+    for (size_t i = 0; i < 2; ++i) {
+      for (size_t j = 0; j < 2; ++j) {
+        for (size_t k = 0; k < 2; ++k) {
+          expected(i, j) +=
+              (alpha * generator(i, k) - (i == k ? square(omega) : 0.0)) *
+              rotation(k, j);
+        }
+      }
+    }
+    CHECK_ITERABLE_APPROX(rotation_matrix_second_deriv<2>(time, angle),
+                          expected);
+  }
+  {
+    INFO("Dim = 3");
+    const std::array<DataVector, 1> initial_quaternion{
+        DataVector{{cos(0.2), 0.0, sin(0.2), 0.0}}};
+    const domain::FunctionsOfTime::QuaternionFunctionOfTime<3> quaternion(
+        initial_time, initial_quaternion,
+        std::array<DataVector, 4>{{{0.0, 0.0, 0.0},
+                                   {0.6, -0.4, 1.1},
+                                   {-0.7, 0.5, 0.2},
+                                   {0.3, 0.1, -0.4}}},
+        initial_time + 5.0);
+    // The quaternion is integrated numerically.
+    check_against_finite_differences.operator()<3>(quaternion, 1.0e-8);
+    // Uniform rotation about z: d^2R/dt^2 = -omega^2 R in the xy block.
+    const std::array<DataVector, 4> uniform{
+        DataVector{3, 0.0}, DataVector{{0.0, 0.0, 2.0}}, DataVector{3, 0.0},
+        DataVector{3, 0.0}};
+    const domain::FunctionsOfTime::QuaternionFunctionOfTime<3> about_z(
+        initial_time,
+        std::array<DataVector, 1>{DataVector{{1.0, 0.0, 0.0, 0.0}}}, uniform,
+        initial_time + 5.0);
+    const double theta = 2.0 * time;
+    const Matrix expected{{-4.0 * cos(theta), 4.0 * sin(theta), 0.0},
+                          {-4.0 * sin(theta), -4.0 * cos(theta), 0.0},
+                          {0.0, 0.0, 0.0}};
+    Approx custom_approx = Approx::custom().epsilon(5.0e-11).scale(1.0);
+    CHECK_ITERABLE_CUSTOM_APPROX(rotation_matrix_second_deriv<3>(time, about_z),
+                                 expected, custom_approx);
+  }
+}
+
 SPECTRE_TEST_CASE(
     "Unit.Domain.CoordinateMaps.TimeDependent.RotationMatrixHelpers",
     "[Unit][Domain]") {
   test_rotation_matrix_helpers_2d();
   test_rotation_matrix_helpers_3d();
+  test_rotation_matrix_second_deriv();
 }
 }  // namespace

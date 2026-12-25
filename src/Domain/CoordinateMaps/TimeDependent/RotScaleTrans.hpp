@@ -10,6 +10,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #include "DataStructures/Tensor/TypeAliases.hpp"
 #include "PointwiseFunctions/MathFunctions/MathFunction.hpp"
@@ -329,6 +330,63 @@ class RotScaleTrans {
           std::unique_ptr<domain::FunctionsOfTime::FunctionOfTime>>&
           functions_of_time) const;
 
+  /// @{
+  /*!
+   * \brief Analytic second derivatives of the map at fixed source coordinates.
+   *
+   * \details Write the map as \f$\bar\xi^i = s(r,t) y^i + h(r) T^i(t)\f$
+   * with \f$y^i = R^i{}_j(t)\xi^j\f$ and \f$r = |\vec\xi|\f$. In the inner
+   * region \f$s = E_a, h = 1\f$, in the outer region \f$s = E_b, h = 0\f$,
+   * and in the transition region
+   * \f$s = A + C/r\f$, \f$h = (R_{out} - r)/(R_{out} - R_{in})\f$ with
+   * \f$A = (R_{out}E_b - R_{in}E_a)/(R_{out} - R_{in})\f$ and
+   * \f$C = R_{in}R_{out}(E_a - E_b)/(R_{out} - R_{in})\f$. An absent
+   * rotation, expansion, or translation sets \f$R = 1\f$, \f$E_a = E_b =
+   * 1\f$, or \f$T = 0\f$, respectively, and its function of time is not
+   * accessed. With \f$p_{,j} = p_r n_j\f$ and
+   * \f$p_{,jk} = p_{rr} n_j n_k + (p_r/r)(\delta_{jk} - n_j n_k)\f$ for the
+   * radial coefficients, \f$n_j = \xi_j/r\f$,
+   *
+   * \f{align*}{
+   *   \partial_t \partial_j \bar\xi^i &= \dot{s} R^i{}_j + s \dot{R}^i{}_j
+   *     + \dot{s}_{,j} y^i + s_{,j} \dot{y}^i + h_{,j} \dot{T}^i, \\
+   *   \partial_t^2 \bar\xi^i &= \ddot{s} y^i + 2 \dot{s} \dot{y}^i
+   *     + s \ddot{y}^i + h \ddot{T}^i, \\
+   *   \partial_j \partial_k \bar\xi^i &= s_{,jk} y^i + s_{,j} R^i{}_k
+   *     + s_{,k} R^i{}_j + h_{,jk} T^i.
+   * \f}
+   *
+   * The radial derivatives are those of the configured block region, so they
+   * are one-sided at the region boundaries, and the inner and outer regions
+   * are affine at every point including the origin. The time-time Hessian
+   * requires second time derivatives of the functions of time.
+   */
+  template <typename T>
+  tnsr::Ij<tt::remove_cvref_wrap_t<T>, Dim, Frame::NoFrame> hessian_time_space(
+      const std::array<T, Dim>& source_coords, double time,
+      const std::unordered_map<
+          std::string,
+          std::unique_ptr<domain::FunctionsOfTime::FunctionOfTime>>&
+          functions_of_time) const;
+
+  template <typename T>
+  std::array<tt::remove_cvref_wrap_t<T>, Dim> hessian_time_time(
+      const std::array<T, Dim>& source_coords, double time,
+      const std::unordered_map<
+          std::string,
+          std::unique_ptr<domain::FunctionsOfTime::FunctionOfTime>>&
+          functions_of_time) const;
+
+  template <typename T>
+  tnsr::Ijj<tt::remove_cvref_wrap_t<T>, Dim, Frame::NoFrame>
+  hessian_space_space(
+      const std::array<T, Dim>& source_coords, double time,
+      const std::unordered_map<
+          std::string,
+          std::unique_ptr<domain::FunctionsOfTime::FunctionOfTime>>&
+          functions_of_time) const;
+  /// @}
+
   // NOLINTNEXTLINE(google-runtime-references)
   void pup(PUP::er& p);
 
@@ -340,6 +398,26 @@ class RotScaleTrans {
   const std::unordered_set<std::string>& function_of_time_names() const {
     return f_of_t_names_;
   }
+
+  /// @{
+  /// The configuration given to the constructor: the names of the functions
+  /// of time of the scales \f$E_a\f$ and \f$E_b\f$ (both disengaged without
+  /// expansion), the rotation, and the translation (each disengaged if
+  /// absent), and the block region.
+  const std::optional<std::string>& scale_a_f_of_t_name() const {
+    return scale_f_of_t_a_;
+  }
+  const std::optional<std::string>& scale_b_f_of_t_name() const {
+    return scale_f_of_t_b_;
+  }
+  const std::optional<std::string>& rot_f_of_t_name() const {
+    return rot_f_of_t_;
+  }
+  const std::optional<std::string>& trans_f_of_t_name() const {
+    return trans_f_of_t_;
+  }
+  BlockRegion region() const { return region_; }
+  /// @}
 
  private:
   template <size_t LocalDim>

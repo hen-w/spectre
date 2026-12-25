@@ -8,7 +8,10 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/Matrix.hpp"
@@ -596,11 +599,339 @@ void test_RotScaleTrans() {
   check_names4(rot_scale_trans_map_transition.function_of_time_names());
   check_names4(rot_scale_trans_map_outer.function_of_time_names());
 }
+namespace {
+// Functions of time with nonzero first and second derivatives: angular
+// acceleration, unequal time-dependent scales below one (so that no point of
+// the transition region is translated outside the outer radius) and an
+// accelerating translation.
+template <size_t Dim>
+std::unordered_map<std::string,
+                   std::unique_ptr<domain::FunctionsOfTime::FunctionOfTime>>
+hessian_functions_of_time(const double initial_time) {
+  using Polynomial = domain::FunctionsOfTime::PiecewisePolynomial<3>;
+  std::unordered_map<std::string,
+                     std::unique_ptr<domain::FunctionsOfTime::FunctionOfTime>>
+      functions_of_time{};
+  const double expiration = initial_time + 10.0;
+  if constexpr (Dim == 2) {
+    functions_of_time["Rotation"] = std::make_unique<Polynomial>(
+        initial_time, std::array<DataVector, 4>{{{0.7}, {-1.3}, {0.9}, {-0.6}}},
+        expiration);
+  } else {
+    const std::array<DataVector, 1> initial_quaternion{
+        DataVector{{cos(0.35), 0.6 * sin(0.35), 0.0, 0.8 * sin(0.35)}}};
+    functions_of_time["Rotation"] =
+        std::make_unique<domain::FunctionsOfTime::QuaternionFunctionOfTime<3>>(
+            initial_time, initial_quaternion,
+            std::array<DataVector, 4>{{{0.0, 0.0, 0.0},
+                                       {0.4, -1.1, 0.7},
+                                       {-0.5, 0.3, 0.8},
+                                       {0.2, 0.6, -0.3}}},
+            expiration);
+  }
+  functions_of_time["ExpansionA"] = std::make_unique<Polynomial>(
+      initial_time, std::array<DataVector, 4>{{{0.9}, {0.05}, {-0.1}, {0.2}}},
+      expiration);
+  functions_of_time["ExpansionB"] = std::make_unique<Polynomial>(
+      initial_time, std::array<DataVector, 4>{{{0.95}, {-0.03}, {0.08}, {0.1}}},
+      expiration);
+  std::array<DataVector, 4> translation{};
+  const std::array<std::array<double, 3>, 4> translation_values{
+      {{{0.2, -0.1, 0.15}},
+       {{0.3, 0.25, -0.2}},
+       {{-0.4, 0.35, 0.1}},
+       {{0.3, -0.2, 0.5}}}};
+  for (size_t d = 0; d < 4; ++d) {
+    gsl::at(translation, d) = DataVector{Dim};
+    for (size_t i = 0; i < Dim; ++i) {
+      gsl::at(translation, d)[i] = gsl::at(gsl::at(translation_values, d), i);
+    }
+  }
+  functions_of_time["Translation"] =
+      std::make_unique<Polynomial>(initial_time, translation, expiration);
+  return functions_of_time;
+}
+
+// Points at distinct directions and the given radii.
+template <size_t Dim>
+std::array<DataVector, Dim> points_at_radii(const std::vector<double>& radii) {
+  std::array<DataVector, Dim> points{};
+  for (size_t i = 0; i < Dim; ++i) {
+    gsl::at(points, i) = DataVector{radii.size()};
+  }
+  for (size_t p = 0; p < radii.size(); ++p) {
+    const double angle = 0.4 + 1.3 * static_cast<double>(p);
+    const double polar = 0.5 + 0.7 * static_cast<double>(p);
+    if constexpr (Dim == 2) {
+      points[0][p] = radii[p] * cos(angle);
+      points[1][p] = radii[p] * sin(angle);
+    } else {
+      points[0][p] = radii[p] * sin(polar) * cos(angle);
+      points[1][p] = radii[p] * sin(polar) * sin(angle);
+      points[2][p] = radii[p] * cos(polar);
+    }
+  }
+  return points;
+}
+
+template <size_t Dim>
+void test_hessians() {
+  CAPTURE(Dim);
+  using Map = domain::CoordinateMaps::TimeDependent::RotScaleTrans<Dim>;
+  using BlockRegion = typename Map::BlockRegion;
+  const double initial_time = 0.5;
+  const double time = 0.8;
+  const auto functions_of_time = hessian_functions_of_time<Dim>(initial_time);
+  const double inner_radius = 2.0;
+  const double outer_radius = 7.0;
+  // The quaternion is integrated numerically, so its finite differences in
+  // time are less accurate.
+  Approx local_approx =
+      Approx::custom().epsilon(Dim == 2 ? 1.0e-9 : 1.0e-8).scale(1.0);
+
+  for (const bool with_expansion : {false, true}) {
+    for (const bool with_rotation : {false, true}) {
+      for (const bool with_translation : {false, true}) {
+        if (not(with_expansion or with_rotation or with_translation)) {
+          continue;
+        }
+        CAPTURE(with_expansion);
+        CAPTURE(with_rotation);
+        CAPTURE(with_translation);
+        for (const auto region : {BlockRegion::Inner, BlockRegion::Transition,
+                                  BlockRegion::Outer}) {
+          CAPTURE(static_cast<int>(region));
+          const Map map = serialize_and_deserialize(
+              Map{with_expansion
+                      ? std::optional<
+                            std::pair<std::string, std::string>>{{"ExpansionA",
+                                                                  "ExpansionB"}}
+                      : std::nullopt,
+                  with_rotation ? std::optional<std::string>{"Rotation"}
+                                : std::nullopt,
+                  with_translation ? std::optional<std::string>{"Translation"}
+                                   : std::nullopt,
+                  inner_radius, outer_radius, region});
+          // The transition stencils extend to both sides of the region
+          // radii, where the transition formulas still hold; points on both
+          // sides of the midpoint where the evaluation formulas switch. The
+          // affine regions include the origin.
+          const auto points =
+              region == BlockRegion::Transition
+                  ? points_at_radii<Dim>(
+                        {inner_radius, 2.7, 4.49, 4.51, 6.2, outer_radius})
+                  : points_at_radii<Dim>({0.0, 0.3, 1.9, 5.0, 8.5});
+          test_hessian_time_space(map, points, time, functions_of_time,
+                                  local_approx);
+          test_hessian_time_time(map, points, time, functions_of_time,
+                                 local_approx);
+          test_hessian_space_space(map, points, time, functions_of_time,
+                                   local_approx);
+
+          // The affine regions have no spatial Hessian; the time-space
+          // Hessian of the inner region is independent of the translation.
+          if (region != BlockRegion::Transition) {
+            const auto spatial_hessian =
+                map.hessian_space_space(points, time, functions_of_time);
+            for (const auto& component : spatial_hessian) {
+              CHECK(max(abs(component)) == 0.0);
+            }
+          }
+
+          // The same Hessians through the generic CoordinateMap, and the
+          // analytic inverse Hessian (the map does not support autodiff)
+          // against the inverse of the forward Hessian computed
+          // independently.
+          const auto coordinate_map =
+              domain::make_coordinate_map_base<Frame::Grid, Frame::Inertial>(
+                  map);
+          tnsr::I<DataVector, Dim, Frame::Grid> grid_points{};
+          for (size_t i = 0; i < Dim; ++i) {
+            grid_points.get(i) = gsl::at(points, i);
+          }
+          const auto direct_time_space =
+              map.hessian_time_space(points, time, functions_of_time);
+          const auto direct_time_time =
+              map.hessian_time_time(points, time, functions_of_time);
+          const auto direct_space_space =
+              map.hessian_space_space(points, time, functions_of_time);
+          const auto base_time_space = coordinate_map->hessian_time_space(
+              grid_points, time, functions_of_time);
+          const auto base_time_time = coordinate_map->hessian_time_time(
+              grid_points, time, functions_of_time);
+          const auto base_space_space = coordinate_map->hessian_space_space(
+              grid_points, time, functions_of_time);
+          const auto inverse_jacobian = coordinate_map->inv_jacobian(
+              grid_points, time, functions_of_time);
+          const auto inverse_hessian = coordinate_map->inv_hessian(
+              grid_points, inverse_jacobian, time, functions_of_time);
+          for (size_t i = 0; i < Dim; ++i) {
+            CHECK_ITERABLE_APPROX(base_time_time.get(i),
+                                  gsl::at(direct_time_time, i));
+            for (size_t j = 0; j < Dim; ++j) {
+              CHECK_ITERABLE_APPROX(base_time_space.get(i, j),
+                                    direct_time_space.get(i, j));
+              for (size_t k = 0; k < Dim; ++k) {
+                CHECK_ITERABLE_APPROX(base_space_space.get(i, j, k),
+                                      direct_space_space.get(i, j, k));
+                // d^2 xi^i / dx^j dx^k = -K^i_l S^l_mn K^m_j K^n_k
+                DataVector expected_inverse_hessian{points[0].size(), 0.0};
+                for (size_t l = 0; l < Dim; ++l) {
+                  for (size_t m = 0; m < Dim; ++m) {
+                    for (size_t n = 0; n < Dim; ++n) {
+                      expected_inverse_hessian -=
+                          inverse_jacobian.get(i, l) *
+                          direct_space_space.get(l, m, n) *
+                          inverse_jacobian.get(m, j) *
+                          inverse_jacobian.get(n, k);
+                    }
+                  }
+                }
+                CHECK_ITERABLE_APPROX(inverse_hessian.get(i, j, k),
+                                      expected_inverse_hessian);
+              }
+            }
+          }
+          // The inverse Hessian is the spatial derivative of the inverse
+          // Jacobian, d_k (dxi^i/dx^j), at a single point.
+          if (region == BlockRegion::Transition) {
+            const std::array<double, Dim> source_point = [&points]() {
+              std::array<double, Dim> result{};
+              for (size_t i = 0; i < Dim; ++i) {
+                gsl::at(result, i) = gsl::at(points, i)[1];
+              }
+              return result;
+            }();
+            const auto target_point =
+                map(source_point, time, functions_of_time);
+            const auto inverse_jacobian_at =
+                [&map, &time, &functions_of_time](
+                    const std::array<double, Dim>& inertial_point) {
+                  const auto grid_point =
+                      map.inverse(inertial_point, time, functions_of_time);
+                  const auto inv_jac =
+                      map.inv_jacobian(*grid_point, time, functions_of_time);
+                  std::array<double, Dim * Dim> result{};
+                  for (size_t i = 0; i < Dim; ++i) {
+                    for (size_t j = 0; j < Dim; ++j) {
+                      gsl::at(result, i * Dim + j) = inv_jac.get(i, j);
+                    }
+                  }
+                  return result;
+                };
+            for (size_t k = 0; k < Dim; ++k) {
+              const auto numerical = numerical_derivative(
+                  inverse_jacobian_at, target_point, k, 1.0e-4);
+              for (size_t i = 0; i < Dim; ++i) {
+                for (size_t j = 0; j < Dim; ++j) {
+                  CHECK(inverse_hessian.get(i, j, k)[1] ==
+                        local_approx(gsl::at(numerical, i * Dim + j)));
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Equal time-dependent scales give a spatially affine transition. Its
+  // spatial Hessian vanishes and its mixed Hessian is the scale rate times I.
+  {
+    std::unordered_map<std::string,
+                       std::unique_ptr<domain::FunctionsOfTime::FunctionOfTime>>
+        equal_scales{};
+    using Polynomial = domain::FunctionsOfTime::PiecewisePolynomial<2>;
+    equal_scales["ExpansionA"] = std::make_unique<Polynomial>(
+        initial_time, std::array<DataVector, 3>{{{0.9}, {0.2}, {0.3}}},
+        initial_time + 10.0);
+    equal_scales["ExpansionB"] = std::make_unique<Polynomial>(
+        initial_time, std::array<DataVector, 3>{{{0.9}, {0.2}, {0.3}}},
+        initial_time + 10.0);
+    const Map map{
+        std::pair<std::string, std::string>{"ExpansionA", "ExpansionB"},
+        std::nullopt,
+        std::nullopt,
+        inner_radius,
+        outer_radius,
+        BlockRegion::Transition};
+    const auto points = points_at_radii<Dim>({2.5, 4.0, 6.5});
+    for (const auto& component :
+         map.hessian_space_space(points, time, equal_scales)) {
+      CHECK_ITERABLE_APPROX(component, DataVector(points[0].size(), 0.0));
+    }
+    const auto time_space = map.hessian_time_space(points, time, equal_scales);
+    const double dt_scale = 0.2 + 0.3 * (time - initial_time);
+    for (size_t i = 0; i < Dim; ++i) {
+      for (size_t j = 0; j < Dim; ++j) {
+        CHECK_ITERABLE_APPROX(
+            time_space.get(i, j),
+            DataVector(points[0].size(), i == j ? dt_scale : 0.0));
+      }
+    }
+  }
+}
+
+// The configuration accessors return the constructor arguments, also after
+// serialization and through the maps of a CoordinateMap.
+template <size_t Dim>
+void test_configuration() {
+  using RotScaleTrans =
+      domain::CoordinateMaps::TimeDependent::RotScaleTrans<Dim>;
+  using BlockRegion = typename RotScaleTrans::BlockRegion;
+  const std::pair<std::string, std::string> scale_pair{"expansion_a",
+                                                       "expansion_b"};
+  for (const auto region :
+       {BlockRegion::Inner, BlockRegion::Transition, BlockRegion::Outer}) {
+    const RotScaleTrans full{scale_pair, "rotation", "translation",
+                             1.0,        5.0,        region};
+    for (const auto& map : {full, serialize_and_deserialize(full)}) {
+      CHECK(map.scale_a_f_of_t_name() ==
+            std::optional<std::string>{"expansion_a"});
+      CHECK(map.scale_b_f_of_t_name() ==
+            std::optional<std::string>{"expansion_b"});
+      CHECK(map.rot_f_of_t_name() == std::optional<std::string>{"rotation"});
+      CHECK(map.trans_f_of_t_name() ==
+            std::optional<std::string>{"translation"});
+      CHECK(map.region() == region);
+    }
+    const RotScaleTrans scale_only{scale_pair, std::nullopt, std::nullopt,
+                                   1.0,        5.0,          region};
+    CHECK(scale_only.scale_a_f_of_t_name() ==
+          std::optional<std::string>{"expansion_a"});
+    CHECK(scale_only.scale_b_f_of_t_name() ==
+          std::optional<std::string>{"expansion_b"});
+    CHECK_FALSE(scale_only.rot_f_of_t_name().has_value());
+    CHECK_FALSE(scale_only.trans_f_of_t_name().has_value());
+    const RotScaleTrans rotation_only{std::nullopt, "rotation", std::nullopt,
+                                      1.0,          5.0,        region};
+    CHECK_FALSE(rotation_only.scale_a_f_of_t_name().has_value());
+    CHECK_FALSE(rotation_only.scale_b_f_of_t_name().has_value());
+    CHECK(rotation_only.rot_f_of_t_name() ==
+          std::optional<std::string>{"rotation"});
+    CHECK(rotation_only.region() == region);
+    const auto coordinate_map =
+        domain::make_coordinate_map<Frame::Grid, Frame::Inertial>(full);
+    CHECK(std::get<0>(coordinate_map.maps()) == full);
+  }
+}
+}  // namespace
+
 namespace domain {
 // [[Timeout, 45]]
 SPECTRE_TEST_CASE("Unit.Domain.CoordinateMaps.TimeDependent.RotScaleTrans",
                   "[Domain][Unit]") {
   test_RotScaleTrans<2>();
   test_RotScaleTrans<3>();
+  test_configuration<2>();
+  test_configuration<3>();
+}
+
+// [[Timeout, 30]]
+SPECTRE_TEST_CASE(
+    "Unit.Domain.CoordinateMaps.TimeDependent.RotScaleTrans.Hessians",
+    "[Domain][Unit]") {
+  test_hessians<2>();
+  test_hessians<3>();
 }
 }  // namespace domain
