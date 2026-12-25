@@ -25,6 +25,7 @@ spectre_target_sources(
   NormalOperator.cpp
   NumericInitialData.cpp
   PrepareChartFields.cpp
+  StageGeometry.cpp
   TimeDerivative.cpp
   )
 
@@ -49,6 +50,7 @@ spectre_target_headers(
   NumericInitialData.hpp
   PointwiseFields.hpp
   PrepareChartFields.hpp
+  StageGeometry.hpp
   StepActions.hpp
   SubcellStepActions.hpp
   System.hpp

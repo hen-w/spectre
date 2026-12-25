@@ -18,6 +18,7 @@
 #include "Evolution/Systems/Ccz4/FiniteDifference/Tags.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/Chart.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/LocalOperators.hpp"
+#include "Evolution/Systems/Ccz4/GradientProjection/StageGeometry.hpp"
 #include "Evolution/Systems/Ccz4/Tags.hpp"
 #include "NumericalAlgorithms/DiscontinuousGalerkin/Tags/OptionsGroup.hpp"
 #include "Options/Auto.hpp"
@@ -39,7 +40,8 @@ struct TopShellFilterGain {
       "removes the shell. On spherical-harmonic shells it multiplies the "
       "highest radial degree within the retained angular space instead, and "
       "1 still removes the angular content outside that space (see "
-      "ShellAngularModesToKill)."};
+      "ShellAngularModesToKill); there the potentials are also projected "
+      "onto the retained angular space at every gain."};
   static type lower_bound() { return 0.0; }
   static type upper_bound() { return 1.0; }
   using group = ::dg::OptionTags::DiscontinuousGalerkinGroup;
@@ -51,8 +53,9 @@ struct TopShellFilterGain {
 struct ShellAngularModesToKill {
   using type = size_t;
   static constexpr Options::String help = {
-      "The number of top angular bands removed by the velocity filter on "
-      "spherical-harmonic shells: the retained angular space is the range of "
+      "The number of top angular bands removed by the velocity filter and the "
+      "angular projection of the potentials on spherical-harmonic shells: the "
+      "retained angular space is the range of "
       "the native tensor spherical-harmonic filter with this many removed "
       "bands (0 still removes the tensor content of total degree above L). "
       "It must not exceed L on any shell element and is ignored on other "
@@ -178,10 +181,32 @@ struct PackagedPotentials : db::SimpleTag {
   using type = ChartVector<number_of_potentials>;
 };
 
-/// \brief The static per-element fit and filter operators, see
-/// `Ccz4::GradientProjection::LocalOperators`.
+/// \brief The signed normal mesh velocity \f$v_n=v^in_i\f$ with the packaging
+/// side's outward unit normal packaged on a face (zero on a static mesh).
+struct PackagedNormalDotMeshVelocity : db::SimpleTag {
+  using type = Scalar<DataVector>;
+};
+
+/// \brief The per-element fit and filter operators of the reference (grid)
+/// geometry, see `Ccz4::GradientProjection::LocalOperators` and
+/// `Ccz4::GradientProjection::StageGeometry`. On a static mesh the grid and
+/// inertial geometries coincide.
 struct LocalOperators : db::SimpleTag {
   using type = ::Ccz4::GradientProjection::LocalOperators;
+};
+
+/*!
+ * \brief The geometry of the current right-hand side, see
+ * `Ccz4::GradientProjection::StageGeometry`.
+ *
+ * \details `ComputeVolumeTargets` updates it from the domain quantities at the
+ * stage time and `FinalizeTimeDerivative` reuses it, so the current-geometry
+ * operators are built at most once per right-hand side. It keeps only the
+ * operators of the last update; it is not part of the evolved state or the
+ * time-stepper history.
+ */
+struct StageGeometry : db::SimpleTag {
+  using type = ::Ccz4::GradientProjection::StageGeometry;
 };
 
 /// \brief The gain \f$g\f$ of the filter \f$F=\Pi+g(I-\Pi)\f$ on the

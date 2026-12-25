@@ -32,6 +32,11 @@ constexpr size_t number_of_shell_filter_fields = number_of_potentials + 3;
 using ShellFilterFields =
     std::array<gsl::not_null<DataVector*>, number_of_shell_filter_fields>;
 
+/// The potentials \f$u\f$ projected by the shell angular projection, in the
+/// order of `PotentialIndex`.
+using ShellPotentialFields =
+    std::array<gsl::not_null<DataVector*>, number_of_potentials>;
+
 /*!
  * \brief The retained angular spaces of the native tensor spherical-harmonic
  * filter, shared by all shell elements with the same \f$L\f$ and number of
@@ -88,8 +93,7 @@ const ShellFilterAngularSpaces& shell_filter_angular_spaces(
     size_t l_max, size_t angular_modes_to_kill);
 
 /*!
- * \brief The general evaluation of the shell velocity filter, valid for any
- * positive mass.
+ * \brief The velocity and angular potential filters on a DG harmonic shell.
  *
  * \details The filter acts on five groups of `ShellFilterFields`: the five
  * trace-free components of \f$R_H\f$ (rank two), \f$R_\phi\f$ and
@@ -120,83 +124,53 @@ const ShellFilterAngularSpaces& shell_filter_angular_spaces(
  * \sum_kt_kc_k\f$ with \f$H=\sum_it_i^2A_i^{-1}\f$. The Cholesky factors of
  * the \f$A_i\f$ and of \f$H\f$ are stored; it is an `ERROR` if one of these
  * matrices is not positive definite.
- */
-class GeneralShellFilter {
- public:
-  GeneralShellFilter() = default;
-  GeneralShellFilter(const Mesh<3>& mesh, const DataVector& mass,
-                     size_t angular_modes_to_kill);
-
-  /// Apply the filter with the gain \f$g\f$ in place.
-  void apply(const ShellFilterFields& fields, double gain) const;
-
-  // NOLINTNEXTLINE(google-runtime-references)
-  void pup(PUP::er& p);
-
- private:
-  friend bool operator==(const GeneralShellFilter& lhs,
-                         const GeneralShellFilter& rhs);
-
-  void apply_rank(const std::vector<DataVector*>& fields, size_t rank,
-                  double gain) const;
-
-  Mesh<3> mesh_{};
-  size_t angular_modes_to_kill_ = 0;
-  DataVector mass_{};
-  DataVector top_radial_mode_{};
-  // For each rank, the lower Cholesky factors of A_0, ..., A_{N_r-1} and of
-  // H, side by side.
-  std::array<Matrix, 3> factors_{};
-  // Not serialized: re-resolved from `shell_filter_angular_spaces` at
-  // construction and when unpacking, so no application takes the cache lock.
-  const ShellFilterAngularSpaces* spaces_ = nullptr;
-};
-
-bool operator!=(const GeneralShellFilter& lhs, const GeneralShellFilter& rhs);
-
-/*!
- * \brief The separable evaluation of the shell velocity filter.
  *
- * \details With \f$\rho_i\f$ the average over the angular points \f$j\f$ of
- * \f$m(i,j)/w_\Omega(j)\f$, this applies to each group of `ShellFilterFields`
- * (see `GeneralShellFilter`) the native angular tensor filter of
- * `ShellFilterAngularSpaces` (through the Spherepack transforms, on the
- * `tnsr::ii` storage for rank two) at every radial point, and then the
- * radial filter \f$I-(1-g)\,q\,(\rho q)^T\f$ along every radial line, where
- * \f$q\propto t/\rho\f$ (\f$t\f$ as in `GeneralShellFilter`) is the unit
- * \f$\rho\f$-weighted complement of \f$\mathcal P_{N_r-2}\f$. It equals the
- * general evaluation when the mass is \f$m(i,j)=\rho_iw_\Omega(j)\f$.
+ * For a separable mass \f$m(i,j)=\rho_iw_\Omega(j)\f$, the angular
+ * projection uses the native Spherepack tensor filter on each radial slice.
+ * The radial filter is \f$I-(1-g)q(\rho q)^T\f$, where \f$q\propto t/\rho\f$
+ * has unit norm in the radial mass.
  */
-class SeparableShellFilter {
+class ShellFilter {
  public:
-  SeparableShellFilter() = default;
-  SeparableShellFilter(const Mesh<3>& mesh, const DataVector& mass,
-                       size_t angular_modes_to_kill);
+  enum class Policy { FromReferenceMass, General, Separable };
 
-  /// Apply the filter with the gain \f$g\f$ in place.
-  void apply(const ShellFilterFields& fields, double gain) const;
+  ShellFilter() = default;
+  ShellFilter(const Mesh<3>& mesh, const DataVector& mass,
+              size_t angular_modes_to_kill, Policy policy);
+
+  void apply(const ShellFilterFields& fields, double gain) const {
+    apply_fields(fields, gain);
+  }
+  /// Project the potentials onto the retained angular space on each slice.
+  void project_angular(const ShellPotentialFields& fields) const {
+    apply_fields(fields, 1.0);
+  }
+  /// The angular average of the nodal mass divided by the angular weight.
+  const DataVector& radial_weights() const { return radial_weights_; }
 
   // NOLINTNEXTLINE(google-runtime-references)
   void pup(PUP::er& p);
 
  private:
-  friend bool operator==(const SeparableShellFilter& lhs,
-                         const SeparableShellFilter& rhs);
-
-  void apply_rank(const std::vector<DataVector*>& fields, size_t rank,
-                  double gain) const;
+  friend bool operator==(const ShellFilter& lhs, const ShellFilter& rhs);
+  using FieldSpan = gsl::span<const gsl::not_null<DataVector*>>;
+  void apply_fields(FieldSpan fields, double gain) const;
+  void apply_general(FieldSpan fields, size_t rank, double gain) const;
+  void apply_separable(FieldSpan fields, size_t rank, double gain) const;
 
   Mesh<3> mesh_{};
   size_t angular_modes_to_kill_ = 0;
   DataVector radial_weights_{};
   DataVector top_radial_mode_{};
-  // Not serialized: re-resolved from `shell_filter_angular_spaces` at
-  // construction and when unpacking, so no application takes the cache lock.
+  // Empty for the separable evaluation. For a general mass, factors_ holds
+  // Cholesky factors of A_0, ..., A_{N_r-1} and H side by side for each rank.
+  DataVector general_mass_{};
+  std::array<Matrix, 3> factors_{};
+  // Restored from the angular cache when unpacking.
   const ShellFilterAngularSpaces* spaces_ = nullptr;
 };
 
-bool operator!=(const SeparableShellFilter& lhs,
-                const SeparableShellFilter& rhs);
+bool operator!=(const ShellFilter& lhs, const ShellFilter& rhs);
 
 /*!
  * \brief Static element-local operators: the least-squares gradient fit of
@@ -288,28 +262,95 @@ bool operator!=(const SeparableShellFilter& lhs,
  * coordinates, justified by the measured conditioning and guarded by the
  * relative-eigenvalue check.
  *
- * On spherical-harmonic shells the velocity filter acts on grouped tensors:
- * `apply_shell_filter` applies the `SeparableShellFilter` when the mass is
- * separable to within `shell_mass_separability_residual()` \f$\le10^{-13}\f$
- * and the `GeneralShellFilter` otherwise (the two evaluate the same operator
- * up to that residual); `apply_shell_filter_general` and
- * `apply_shell_filter_separable` apply a specific evaluation. All use
- * `shell_angular_modes_to_kill` removed angular bands, which must not exceed
- * \f$L\f$ (it is ignored on tensor-product elements). The operators are valid
- * only for the mesh and Jacobians they were built with.
+ * On spherical-harmonic shells the velocity filter acts on grouped tensors.
+ * `apply_shell_filter` and `apply_shell_angular_projection` use the
+ * filter chosen at construction. Reference operators keep the original
+ * mass-based choice, using the separable filter when the relative mass
+ * residual is at most \f$10^{-13}\f$. A general moving geometry always uses
+ * the full mass-weighted filter. A certified concentric shell always uses the
+ * separable filter. Both evaluations use `shell_angular_modes_to_kill`
+ * removed bands, up to \f$L\f$ (ignored on tensor-product elements). The
+ * operators are valid only for the mesh and Jacobians they were built with.
+ *
+ * `concentric_shell` builds the operators of a spherical-harmonic shell
+ * whose stage geometry is known by construction to be separable, without the
+ * dense shell fit and its general filter factors. With \f$i\f$ the
+ * radial and \f$p\f$ the angular nodes, \f$a,b\f$ the radial and the two
+ * Pfaffian angular directions, the geometry is separable when
+ *
+ * \f{align*}{
+ *   m_{ip}=\rho_iW_p,\qquad
+ *   \sum_kJ^{-1}{}^a{}_kJ^{-1}{}^b{}_k=
+ *   \mathrm{diag}(g_{r,i},g_{t,i},g_{t,i})^{ab},
+ * \f}
+ *
+ * with \f$W\f$ the Spherepack integration weights. This holds for a
+ * round grid shell centered at the origin under a map \f$x=s(|X|,t)Q(t)X\f$,
+ * which maps it to another round shell of radius \f$s|X|\f$.
+ * The caller guarantees this form (see `StageGeometry`); the
+ * separability is not tested. The profiles \f$\rho_i\f$, \f$g_{r,i}\f$ and
+ * \f$g_{t,i}\f$ are the averages over each radial row of \f$m/W\f$, of the
+ * radial entry and of the mean of the angular diagonal entries of the actual
+ * inverse metric, so they agree with every node to roundoff. With the
+ * angular basis \f$Z\f$ of `ShellAngularEigensystem` (\f$Z^TGZ=I\f$,
+ * \f$Z^TKZ=\mathrm{diag}(\lambda_k)\f$, exactly zero on the angular
+ * derivative kernel), the trial functions \f$\sum_kf_k(\xi)(SZ)_k\f$ with
+ * the radial nodal values \f$f_{k,i}\f$ decouple the fit: its stiffness on
+ * angular column \f$k\f$ is
+ *
+ * \f{align*}{
+ *   A_k=D_r^T\mathrm{diag}(\rho g_r)D_r+\lambda_k\mathrm{diag}(\rho g_t)
+ * \f}
+ *
+ * and its mass \f$\mathrm{diag}(\rho)\f$, \f$D_r\f$ the radial nodal
+ * differentiation matrix. The right-hand side is the transpose of the actual
+ * physical derivative applied to the mass-weighted targets (with the
+ * actual inverse Jacobian and mass), and the solution is synthesized with
+ * \f$SZ\f$. For \f$\lambda_k>0\f$ the radial systems are positive
+ * definite. For a kernel column the radial solution is restricted to
+ * \f$\rho^Tf=0\f$ (the bordered matrix \f$A_k+s\rho\rho^T\f$, \f$s>0\f$,
+ * with the right-hand side made consistent) and completed by the constant
+ * \f$\langle(SZ)_k,r^*\rangle_M/\sum_i\rho_i\f$, the \f$M\f$-projection
+ * of the provisional rate. This is the dense fit, in coordinates that
+ * diagonalize its Gram and stiffness simultaneously. The same
+ * relative-eigenvalue bound as for the dense fit applies to the radial
+ * systems in the \f$\rho\f$ metric. `derivative_kernel` returns the
+ * \f$M\f$-orthonormal kernel functions \f$(SZ)_k/\sqrt{\sum_i\rho_i}\f$,
+ * and the shell filter uses the separable evaluation.
  */
 class LocalOperators {
  public:
+  /// The shell filter used with the dense fit.
+  using ShellFilterPolicy = ShellFilter::Policy;
+
   LocalOperators() = default;
   LocalOperators(const Mesh<3>& mesh,
                  const InverseJacobian<DataVector, 3, Frame::ElementLogical,
                                        Frame::Inertial>& inverse_jacobian,
                  const Scalar<DataVector>& det_inverse_jacobian,
-                 size_t shell_angular_modes_to_kill);
+                 size_t shell_angular_modes_to_kill,
+                 ShellFilterPolicy shell_filter_policy =
+                     ShellFilterPolicy::FromReferenceMass);
+
+  /*!
+   * \brief The operators of a spherical-harmonic shell whose stage geometry
+   * the caller guarantees to be separable, built without the dense shell fit
+   * and its general filter factors (see the class documentation). It is an
+   * `ERROR` if the mesh is not a spherical-harmonic shell.
+   */
+  static LocalOperators concentric_shell(
+      const Mesh<3>& mesh,
+      const InverseJacobian<DataVector, 3, Frame::ElementLogical,
+                            Frame::Inertial>& inverse_jacobian,
+      const Scalar<DataVector>& det_inverse_jacobian,
+      size_t shell_angular_modes_to_kill);
 
   const Mesh<3>& mesh() const { return mesh_; }
   /// Whether the operators were built for a spherical-harmonic shell.
   bool is_spherical_shell() const { return spherical_shell_; }
+  /// Whether the operators of a spherical-harmonic shell use the separable
+  /// fit of `concentric_shell`.
+  bool separable_shell_fit() const { return separable_shell_fit_; }
   /// The diagonal \f$m\f$ of the coordinate-map mass matrix.
   const DataVector& mass() const { return mass_; }
   /// \f$V=\mathbf 1^Tm\f$.
@@ -397,32 +438,34 @@ class LocalOperators {
   }
 
   /*!
-   * \brief Apply the shell velocity filter with the given `gain` in place:
-   * the `SeparableShellFilter` when `shell_mass_separability_residual()` is
-   * at most \f$10^{-13}\f$ and the `GeneralShellFilter` otherwise.
+   * \brief Apply the shell velocity filter with the given `gain` in place,
+   * with the evaluation chosen at construction (see the class
+   * documentation).
    *
-   * \details The two are evaluations of the same operator whose results
-   * differ by the residual (relative) up to a conditioning factor of order
-   * one, so the dispatch cannot change the filter beyond roundoff; a mass
-   * that genuinely deviates from
-   * \f$\rho_iw_\Omega(j)\f$ takes the general evaluation. It is an `ERROR`
-   * on a tensor-product element.
+   * \details The two evaluations are of the same operator; for a separable
+   * mass their results differ by the residual (relative) up to a
+   * conditioning factor of order one. It is an `ERROR` on a tensor-product
+   * element.
    */
   void apply_shell_filter(const ShellFilterFields& fields, double gain) const;
 
-  /// Apply the `GeneralShellFilter` with the given `gain` in place. It is an
-  /// `ERROR` on a tensor-product element.
-  void apply_shell_filter_general(const ShellFilterFields& fields,
-                                  double gain) const;
-
-  /// Apply the `SeparableShellFilter` with the given `gain` in place. It is
-  /// an `ERROR` on a tensor-product element.
-  void apply_shell_filter_separable(const ShellFilterFields& fields,
-                                    double gain) const;
+  /*!
+   * \brief Apply the angular projector of the shell velocity filter (its
+   * unit-gain limit) in place to the potentials \f$u\f$, with the
+   * evaluation of `apply_shell_filter`.
+   *
+   * \details This is the \f$M\f$-orthogonal projection onto
+   * \f$\mathcal P_{N_r-1}\otimes A_r\f$ of each potential group: the five
+   * trace-free components of \f$H\f$ (rank two), \f$\phi\f$ and \f$\alpha\f$
+   * (scalars) and \f$\beta\f$ (vector). It acts on each radial point
+   * separately, so the radial dependence is kept with unit gain. It is an
+   * `ERROR` on a tensor-product element.
+   */
+  void apply_shell_angular_projection(const ShellPotentialFields& fields) const;
 
   /// The largest relative deviation of the mass from the separable form
-  /// \f$\rho_iw_\Omega(j)\f$ of `SeparableShellFilter`. It is an `ERROR` on
-  /// a tensor-product element.
+  /// \f$\rho_iw_\Omega(j)\f$ used by the separable evaluation. It is an `ERROR`
+  /// on a tensor-product element.
   double shell_mass_separability_residual() const;
 
   /// Error if `mesh` differs from the mesh the operators were built for.
@@ -434,7 +477,20 @@ class LocalOperators {
  private:
   friend bool operator==(const LocalOperators& lhs, const LocalOperators& rhs);
 
+  // The mesh checks, mass and inverse Jacobian of both constructions.
+  void initialize(const Mesh<3>& mesh,
+                  const InverseJacobian<DataVector, 3, Frame::ElementLogical,
+                                        Frame::Inertial>& inverse_jacobian,
+                  const Scalar<DataVector>& det_inverse_jacobian);
   void build_tensor_product(const Mesh<3>& mesh);
+  void build_separable_shell(const DataVector& radial_metric,
+                             const DataVector& tangential_metric);
+  // The radial nodal values of the separable fit of a batch, from the
+  // logical fluxes and the weighted provisional rates.
+  void solve_separable_shell(gsl::not_null<double*> radial_values,
+                             const double* logical,
+                             const double* weighted_rates,
+                             size_t number_of_fields) const;
   void build_spherical_shell(
       const Mesh<3>& mesh,
       const InverseJacobian<DataVector, 3, Frame::ElementLogical,
@@ -446,6 +502,11 @@ class LocalOperators {
           gradient_targets,
       const std::array<const DataVector*, NumberOfFields>& provisional_rates)
       const;
+  // The nodal values of the dense shell fit of a batch, in place of the
+  // weighted provisional rates, from the logical fluxes.
+  void fit_dense_shell(gsl::not_null<DataVector*> rates,
+                       const DataVector& logical,
+                       size_t number_of_fields) const;
   void solve_spherical_shell(gsl::not_null<double*> coefficients,
                              size_t number_of_fields,
                              size_t leading_dimension) const;
@@ -479,9 +540,12 @@ class LocalOperators {
   // Shells: the coefficients L_G^{-T} N~ of the M-orthonormal kernel basis.
   Matrix shell_kernel_{};
   size_t shell_angular_modes_to_kill_ = 0;
-  GeneralShellFilter general_shell_filter_{};
-  SeparableShellFilter separable_shell_filter_{};
-  double shell_mass_separability_residual_ = 0.0;
+  ShellFilter shell_filter_{};
+  // Separable shells: the lower Cholesky factors
+  // of the radial systems, the bordered kernel matrix first and then A_k for
+  // the angular columns k beyond the kernel, side by side.
+  bool separable_shell_fit_ = false;
+  Matrix separable_radial_factors_{};
 };
 
 /*!
@@ -520,6 +584,42 @@ struct ShellAngularOperators {
 /// The cached `ShellAngularOperators` for the given \f$L\f$,
 /// \f$2\le L\le150\f$.
 const ShellAngularOperators& shell_angular_operators(size_t l_max);
+
+/*!
+ * \brief The simultaneous diagonalization of the angular Gram matrix and
+ * angular stiffness of the scalar spherical-harmonic basis, shared by all
+ * separable shell operators with this \f$L\f$ (see
+ * `LocalOperators::concentric_shell`).
+ *
+ * \details With the synthesis \f$S\f$ and the native derivatives
+ * \f$T_b=G_bS\f$ of `ShellAngularOperators` and the Spherepack integration
+ * weights \f$W\f$, \f$G=S^TWS\f$ and \f$K=\sum_bT_b^TWT_b\f$. The
+ * columns of `coefficients` (\f$Z\f$) satisfy \f$Z^TGZ=I\f$ and
+ * \f$Z^TKZ=\mathrm{diag}(\lambda)\f$. The first `kernel_size` columns are
+ * a \f$G\f$-orthonormal basis of the angular derivative kernel of
+ * `ShellAngularOperators` (all of its vectors, including the extra discrete
+ * null modes), with \f$\lambda=0\f$ exactly; the others are the
+ * generalized eigenvectors on its \f$G\f$-orthogonal complement in
+ * ascending order of \f$\lambda\f$. `synthesis` and `trial_derivatives`
+ * are \f$SZ\f$ and the stacked \f$T_1Z\f$ and \f$T_2Z\f$. It is an
+ * `ERROR` if \f$G\f$ is not positive definite, if the kernel columns have
+ * \f$\sqrt{\lambda}\f$ above \f$10^{-11}\sqrt{\lambda_{\max}}\f$, if a
+ * complement eigenvalue is below \f$10^{-8}\lambda_{\max}\f$.
+ */
+struct ShellAngularEigensystem {
+  explicit ShellAngularEigensystem(size_t l_max);
+
+  size_t l_max;
+  size_t kernel_size;
+  Matrix coefficients;
+  Matrix synthesis;
+  Matrix trial_derivatives;
+  DataVector eigenvalues;
+};
+
+/// The cached `ShellAngularEigensystem` for the given \f$L\f$,
+/// \f$2\le L\le150\f$.
+const ShellAngularEigensystem& shell_angular_eigensystem(size_t l_max);
 
 bool operator!=(const LocalOperators& lhs, const LocalOperators& rhs);
 }  // namespace Ccz4::GradientProjection

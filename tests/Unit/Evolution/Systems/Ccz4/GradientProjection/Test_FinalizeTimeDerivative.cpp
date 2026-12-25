@@ -26,6 +26,7 @@
 #include "Evolution/Systems/Ccz4/GradientProjection/Chart.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/FinalizeTimeDerivative.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/LocalOperators.hpp"
+#include "Evolution/Systems/Ccz4/GradientProjection/MovingMeshTestHelpers.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/PointwiseFields.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/PrepareChartFields.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/Tags.hpp"
@@ -690,6 +691,281 @@ void test_shell(const gsl::not_null<std::mt19937*> gen, const double f) {
   }
 }
 
+// The finalized chart rates on a moving mesh, for a rigid (similarity) and a
+// non-uniform (transition, with translation taper) stage of a curved
+// tensor-product element and a round shell, with the stage geometry built
+// from the reference (grid) operators:
+// - the fitted rate is the fit, with operators built for the physical stage
+//   geometry, of Q* - g with g = (dt D_i) u, completed from U* in the
+//   derivative kernel (the mean on tensor elements);
+// - the gradient rate is q_t = D r + g with the physical derivative;
+// - the fit is orthogonal: sum_i <D_i s, q_t,i - Q*_i>_M = 0 for random trial
+//   functions s and for the filtered stage potentials (u, projected on shells),
+//   the energy pairing of the first-order block;
+// - the grid-time rate of R along the fitted rates equals
+//   R_u U_0 + L W* + sum_i E_i Q*_i with U_0 = R + v^i q_i (before the
+//   damping), and Z P = 0;
+// - the fitted shift damping with a spatially varying eta changes only the
+//   b rows, by -eta (r_beta - v^k q_beta,k) / f (with the volume source
+//   -eta b in the target), which differs from the static -eta r_beta / f.
+void test_moving(const gsl::not_null<std::mt19937*> gen, const double f) {
+  CAPTURE(f);
+  const auto functions = helpers::moving_functions_of_time();
+  for (const bool shell : {false, true}) {
+    CAPTURE(shell);
+    const helpers::ReferenceGeometry reference =
+        shell ? helpers::shell_element() : helpers::curved_element();
+    const gp::LocalOperators reference_operators =
+        helpers::reference_operators(reference);
+    // The rigid map, the transition with a tapered translation (not
+    // separable) and the concentric transition (separable on the shell).
+    for (const auto& [region, translation] :
+         {std::pair{helpers::RotScaleTrans::BlockRegion::Inner, false},
+          std::pair{helpers::RotScaleTrans::BlockRegion::Transition, true},
+          std::pair{helpers::RotScaleTrans::BlockRegion::Transition, false}}) {
+      CAPTURE(static_cast<int>(region));
+      CAPTURE(translation);
+      const auto map = helpers::moving_map(region, translation);
+      const double time = 1.3;
+      const auto quantities =
+          helpers::stage_quantities(reference, *map, time, functions);
+      gp::StageGeometry stage{};
+      helpers::update(make_not_null(&stage), reference_operators, reference,
+                      *map, time, functions);
+      // The concentric shell uses the separable fit; the independent
+      // reference below is the dense fit in the physical geometry.
+      using Kind = gp::StageGeometry::Kind;
+      CHECK(stage.kind() ==
+            (region == helpers::RotScaleTrans::BlockRegion::Inner
+                 ? Kind::Similarity
+                 : (shell and not translation ? Kind::ConcentricShell
+                                              : Kind::General)));
+      CHECK(stage.similarity_jacobian().has_value() ==
+            (stage.kind() == Kind::Similarity));
+      if (stage.uses_current_operators()) {
+        CHECK(
+            stage.filter_operators(reference_operators).separable_shell_fit() ==
+            (stage.kind() == Kind::ConcentricShell));
+      }
+      // The element data in the physical stage geometry (with the physical
+      // operators, used only as the independent reference).
+      helpers::Geometry physical{};
+      physical.mesh = reference.mesh;
+      physical.logical = logical_coordinates(reference.mesh);
+      physical.inverse_jacobian = quantities.inverse_jacobian;
+      physical.det_inverse_jacobian = quantities.det_inverse_jacobian;
+      const ElementData data = make_element(gen, physical);
+      const size_t n = reference.mesh.number_of_grid_points();
+      const auto& velocity = *quantities.mesh_velocity;
+
+      const auto rates = [&](const gp::Tags::VelocityTarget::type& w_target,
+                             const Scalar<DataVector>& eta) {
+        ChartRates result{gp::Tags::PotentialRateTarget::type{n},
+                          gp::Tags::VelocityTarget::type{n},
+                          gp::Tags::GradientTarget::type{n}};
+        gp::finalized_chart_rates(
+            make_not_null(&result.u_rate), make_not_null(&result.w_rate),
+            make_not_null(&result.fitted_gradient), data.chart.potentials(),
+            gp::log_metric_charts(data.chart.potentials()),
+            data.chart.velocities(), data.q, data.dt_u, w_target, data.dt_q,
+            reference.mesh, quantities.inverse_jacobian, reference_operators,
+            eta, f, stage);
+        return result;
+      };
+      const auto [u_rate, w_rate, gradient_rate] =
+          rates(data.dt_w, Scalar<DataVector>{n, 0.0});
+
+      // The geometric rate and the independent physical fit.
+      gp::Tags::GradientTarget::type geometric{};
+      stage.geometric_gradient_rate(make_not_null(&geometric), data.q);
+      double geometric_size = 0.0;
+      gp::Tags::GradientTarget::type fit_targets{n};
+      for (size_t i = 0; i < 3; ++i) {
+        for (size_t a = 0; a < gp::number_of_potentials; ++a) {
+          fit_targets.get(i, a) = data.dt_q.get(i, a) - geometric.get(i, a);
+          geometric_size =
+              std::max(geometric_size, max(abs(geometric.get(i, a))));
+        }
+      }
+      CHECK(geometric_size > 1.0e-3);
+      std::array<std::array<const DataVector*, gp::number_of_potentials>, 3>
+          targets{};
+      std::array<const DataVector*, gp::number_of_potentials> provisional{};
+      for (size_t a = 0; a < gp::number_of_potentials; ++a) {
+        gsl::at(provisional, a) = &data.dt_u.get(a);
+        for (size_t i = 0; i < 3; ++i) {
+          gsl::at(gsl::at(targets, i), a) = &fit_targets.get(i, a);
+        }
+      }
+      std::array<DataVector, gp::number_of_potentials> expected_rate{};
+      data.operators.fit_from_provisional(make_not_null(&expected_rate),
+                                          targets, provisional);
+      double rate_scale = 1.0;
+      for (const auto& component : expected_rate) {
+        rate_scale = std::max(rate_scale, max(abs(component)));
+      }
+      for (size_t a = 0; a < gp::number_of_potentials; ++a) {
+        CHECK_ITERABLE_CUSTOM_APPROX(
+            u_rate.get(a), gsl::at(expected_rate, a),
+            Approx::custom().epsilon(1.0e-10).scale(rate_scale));
+      }
+      // q_t = D r + g.
+      for (size_t a = 0; a < gp::number_of_potentials; ++a) {
+        const auto derivative =
+            partial_derivative(Scalar<DataVector>{u_rate.get(a)},
+                               reference.mesh, quantities.inverse_jacobian);
+        for (size_t i = 0; i < 3; ++i) {
+          CHECK_ITERABLE_APPROX(
+              gradient_rate.get(i, a),
+              DataVector{derivative.get(i) + geometric.get(i, a)});
+        }
+      }
+      // Orthogonality of the fit residual to the trial gradients, with a
+      // random trial function and with the potentials (energy pairing).
+      const DataVector& mass = data.operators.mass();
+      const auto pairing = [&](const DataVector& trial, const size_t a) {
+        const auto d_trial =
+            partial_derivative(Scalar<DataVector>{trial}, reference.mesh,
+                               quantities.inverse_jacobian);
+        double result = 0.0;
+        double size = 0.0;
+        for (size_t i = 0; i < 3; ++i) {
+          result += sum(mass * d_trial.get(i) *
+                        (gradient_rate.get(i, a) - data.dt_q.get(i, a)));
+          size += sum(mass * abs(d_trial.get(i) * data.dt_q.get(i, a)));
+        }
+        return std::pair{result, size};
+      };
+      std::uniform_real_distribution<double> dist(-1.0, 1.0);
+      // The stage potentials as trial functions: on a shell the filtered
+      // (angularly projected) potentials, which lie in the trial space.
+      std::array<DataVector, gp::number_of_potentials> potentials{};
+      for (size_t a = 0; a < gp::number_of_potentials; ++a) {
+        gsl::at(potentials, a) = DataVector{n};
+        for (size_t s = 0; s < n; ++s) {
+          gsl::at(potentials, a)[s] =
+              gp::potentials_at(data.chart.potentials(), s)[a];
+        }
+      }
+      if (shell) {
+        data.operators.apply_shell_angular_projection(
+            {{&potentials[0], &potentials[1], &potentials[2], &potentials[3],
+              &potentials[4], &potentials[5], &potentials[6], &potentials[7],
+              &potentials[8], &potentials[9]}});
+      }
+      for (size_t a = 0; a < gp::number_of_potentials; ++a) {
+        CAPTURE(a);
+        DataVector trial{n};
+        if (shell) {
+          trial = random_trial_function(gen, reference.mesh);
+        } else {
+          for (double& value : trial) {
+            value = dist(*gen);
+          }
+        }
+        const auto [random_pairing, random_size] = pairing(trial, a);
+        CHECK(std::abs(random_pairing) < 1.0e-10 * (1.0 + random_size));
+        const auto [energy_pairing, energy_size] =
+            pairing(gsl::at(potentials, a), a);
+        CHECK(std::abs(energy_pairing) < 1.0e-10 * (1.0 + energy_size));
+      }
+      // The kernel completion from the provisional rate.
+      if (shell) {
+        const Matrix kernel = data.operators.derivative_kernel();
+        for (size_t a = 0; a < gp::number_of_potentials; ++a) {
+          for (size_t k = 0; k < kernel.columns(); ++k) {
+            double projection = 0.0;
+            double size = 0.0;
+            for (size_t s = 0; s < n; ++s) {
+              projection += mass[s] * kernel(s, k) *
+                            (u_rate.get(a)[s] - data.dt_u.get(a)[s]);
+              size += mass[s] * std::abs(kernel(s, k) * data.dt_u.get(a)[s]);
+            }
+            CHECK(std::abs(projection) < 1.0e-10 * (1.0 + size));
+          }
+        }
+      } else {
+        for (size_t a = 0; a < gp::number_of_potentials; ++a) {
+          CHECK(data.operators.mean(u_rate.get(a)) ==
+                approx(data.operators.mean(data.dt_u.get(a))));
+        }
+      }
+      // The grid-time compatibility before the damping.
+      for (size_t s = 0; s < n; ++s) {
+        const auto u = gp::potentials_at(data.chart.potentials(), s);
+        const auto w = gp::velocities_at(data.chart.velocities(), s);
+        const auto q = gp::gradients_at(data.q, s);
+        const auto r = gp::potentials_at(u_rate, s);
+        const auto w_t = gp::velocities_at(w_rate, s);
+        const auto q_t = gp::gradients_at(gradient_rate, s);
+        const auto w_target = gp::velocities_at(data.dt_w, s);
+        const auto q_target = gp::gradients_at(data.dt_q, s);
+        const gp::LogMetricChart chart{
+            gp::stf_decode(&u[gp::PotentialIndex::log_metric])};
+        gp::PotentialVector provisional_rate =
+            gp::potential_rhs(chart, u, w, q, f);
+        for (size_t i = 0; i < 3; ++i) {
+          provisional_rate =
+              add(provisional_rate, gsl::at(q, i), velocity.get(i)[s]);
+        }
+        const auto numerical_rate = add(
+            add(gp::potential_rhs_potential_derivative(chart, u, w, q, r),
+                gp::potential_rhs(chart, u, w_t, gp::GradientVector{}, f), 1.0),
+            gp::potential_rhs(chart, u, gp::VelocityVector{}, q_t, f), 1.0);
+        const auto target_rate = add(
+            add(gp::potential_rhs_potential_derivative(chart, u, w, q,
+                                                       provisional_rate),
+                gp::potential_rhs(chart, u, w_target, gp::GradientVector{}, f),
+                1.0),
+            gp::potential_rhs(chart, u, gp::VelocityVector{}, q_target, f),
+            1.0);
+        double scale = 1.0;
+        for (const double x : target_rate) {
+          scale = std::max(scale, std::abs(x));
+        }
+        for (size_t a = 0; a < gp::number_of_potentials; ++a) {
+          CHECK(gsl::at(numerical_rate, a) ==
+                approx(gsl::at(target_rate, a)).scale(scale).epsilon(1e-11));
+        }
+        for (size_t i = 0; i < 3; ++i) {
+          CHECK(gsl::at(w_t, gp::VelocityIndex::gamma_hat + i) -
+                    gsl::at(w_t, gp::VelocityIndex::b + i) ==
+                approx(gsl::at(w_target, gp::VelocityIndex::gamma_hat + i) -
+                       gsl::at(w_target, gp::VelocityIndex::b + i)));
+        }
+      }
+      // The fitted shift damping with the inertial part of the shift rate.
+      const Scalar<DataVector> eta = varying_eta(physical);
+      const auto damped = rates(with_volume_damping(data, eta), eta);
+      CHECK(damped.u_rate == u_rate);
+      CHECK(damped.fitted_gradient == gradient_rate);
+      double moving_term = 0.0;
+      for (size_t c = 0; c < gp::number_of_velocities; ++c) {
+        if (c >= gp::VelocityIndex::b) {
+          const size_t i = c - gp::VelocityIndex::b;
+          DataVector inertial_shift_rate =
+              u_rate.get(gp::PotentialIndex::shift + i);
+          for (size_t k = 0; k < 3; ++k) {
+            inertial_shift_rate -=
+                velocity.get(k) * data.q.get(k, gp::PotentialIndex::shift + i);
+          }
+          moving_term = std::max(
+              moving_term, max(abs(get(eta) *
+                                   (inertial_shift_rate -
+                                    u_rate.get(gp::PotentialIndex::shift + i)) /
+                                   f)));
+          CHECK_ITERABLE_APPROX(
+              damped.w_rate.get(c),
+              DataVector{w_rate.get(c) - get(eta) * inertial_shift_rate / f});
+        } else {
+          CHECK_ITERABLE_APPROX(damped.w_rate.get(c), w_rate.get(c));
+        }
+      }
+      CHECK(moving_term > 1.0e-3);
+    }
+  }
+}
+
 // The overload taking the charts of u computed ahead (as ComputeVolumeTargets
 // keeps them for FinalizeTimeDerivative) gives identical rates.
 void test_precomputed_charts(const gsl::not_null<std::mt19937*> gen) {
@@ -741,4 +1017,7 @@ SPECTRE_TEST_CASE(
   test_physical_rates(make_not_null(&gen), false);
   test_physical_rates(make_not_null(&gen), true);
   test_precomputed_charts(make_not_null(&gen));
+  for (const double f : {1.0, 0.5}) {
+    test_moving(make_not_null(&gen), f);
+  }
 }

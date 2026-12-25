@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <vector>
 
 #include "DataStructures/DataVector.hpp"
@@ -40,14 +41,17 @@ using PackagedFaceData = Variables<
  * packaged by `BoundaryCorrections::UpwindGradientProjection::dg_package_data`
  * (which constructs \f$H\f$ and \f$a\f$ and checks the surface). Only these
  * temporary face values are projected; the gradients are packaged as
- * reconstructed. It is an `ERROR` if the reconstructed metric has a
- * non-positive determinant or the conformal factor or lapse is not positive.
+ * reconstructed. The signed normal mesh velocity is packaged with the given
+ * `normal_covector` (zero without a `mesh_velocity`). It is an `ERROR` if
+ * the reconstructed metric has a non-positive determinant or the conformal
+ * factor or lapse is not positive.
  */
 PackagedFaceData package_finite_difference_face(
     Variables<System::variables_tag_list> reconstructed_vars,
     const tnsr::i<DataVector, 3>& normal_covector,
     const BoundaryCorrections::UpwindGradientProjection& boundary_correction,
-    const Direction<3>& direction);
+    const Direction<3>& direction,
+    const std::optional<tnsr::I<DataVector, 3>>& mesh_velocity = std::nullopt);
 
 /*!
  * \brief On elements using DG, the packaged data of the neighboring
@@ -60,8 +64,10 @@ PackagedFaceData package_finite_difference_face(
  * subcells, the neighbor's face values are reconstructed from them and the
  * received finite-difference ghost data (physical fields and gradients), the
  * face is packaged by `package_finite_difference_face` with the reversed and
- * projected DG normal (the packaged neighbor normal is not used by the
- * correction), and the package is reconstructed onto the DG face points.
+ * projected DG normal and, on a moving mesh, the DG face mesh velocity
+ * projected in the same way (the packaged neighbor normal and normal mesh
+ * velocity are not used by the correction, which uses the local ones), and
+ * the package is reconstructed onto the DG face points.
  *
  * It is an `ERROR` if a mortar's ghost data were not sent by a
  * finite-difference element (DG ghost data carry no gradients), if the

@@ -26,12 +26,18 @@
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/Index.hpp"
 #include "DataStructures/IndexIterator.hpp"
+#include "DataStructures/Matrix.hpp"
 #include "DataStructures/SliceVariables.hpp"
 #include "DataStructures/TaggedTuple.hpp"
+#include "DataStructures/Tensor/Slice.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "DataStructures/Variables.hpp"
 #include "Domain/BoundaryConditions/BoundaryCondition.hpp"
 #include "Domain/BoundaryConditions/Periodic.hpp"
+#include "Domain/CoordinateMaps/CoordinateMap.hpp"
+#include "Domain/CoordinateMaps/CoordinateMap.tpp"
+#include "Domain/CoordinateMaps/TimeDependent/RotScaleTrans.hpp"
+#include "Domain/CoordinateMaps/TimeDependent/RotationMatrixHelpers.hpp"
 #include "Domain/Creators/AlignedLattice.hpp"
 #include "Domain/Creators/DomainCreator.hpp"
 #include "Domain/Creators/Rectilinear.hpp"
@@ -41,6 +47,11 @@
 #include "Domain/Creators/Tags/FunctionsOfTime.hpp"
 #include "Domain/Creators/Tags/InitialExtents.hpp"
 #include "Domain/Creators/Tags/InitialRefinementLevels.hpp"
+#include "Domain/Domain.hpp"
+#include "Domain/FunctionsOfTime/FunctionOfTime.hpp"
+#include "Domain/FunctionsOfTime/PiecewisePolynomial.hpp"
+#include "Domain/FunctionsOfTime/QuaternionFunctionOfTime.hpp"
+#include "Domain/FunctionsOfTime/RegisterDerivedWithCharm.hpp"
 #include "Domain/Structure/Direction.hpp"
 #include "Domain/Structure/DirectionalId.hpp"
 #include "Domain/Structure/DirectionalIdMap.hpp"
@@ -50,6 +61,7 @@
 #include "Domain/Structure/Side.hpp"
 #include "Domain/Tags.hpp"
 #include "Domain/Tags/NeighborMesh.hpp"
+#include "Domain/TagsTimeDependent.hpp"
 #include "Evolution/Actions/RunEventsAndDenseTriggers.hpp"
 #include "Evolution/BoundaryCorrection.hpp"
 #include "Evolution/BoundaryCorrectionTags.hpp"
@@ -456,8 +468,7 @@ make_cache(const DomainCreator<3>& creator,
   get<Ccz4::Tags::Kappa3>(cache) = 0.5;
   get<evolution::Tags::BoundaryCorrection>(cache) =
       std::make_unique<gp::BoundaryCorrections::UpwindGradientProjection>(
-          gp::BoundaryCorrections::ExternalCorrection::Upwind, 1.0, 1.0, 1.0,
-          std::nullopt);
+          gp::BoundaryCorrections::ExternalCorrection::Upwind, 1.0, 1.0, 1.0);
   get<gp::Tags::TopShellFilterGain>(cache) = 0.1;
   get<gp::Tags::ShellAngularModesToKill>(cache) = 4;
   get<::dg::Tags::Formulation>(cache) = ::dg::Formulation::StrongInertial;
@@ -835,8 +846,7 @@ void check_dg_element(const MockRuntimeSystem& runner, const ElementId<3>& id,
   const auto fd_package = gp::package_finite_difference_face(
       std::move(face_values), reversed_normal,
       gp::BoundaryCorrections::UpwindGradientProjection{
-          gp::BoundaryCorrections::ExternalCorrection::Upwind, 1.0, 1.0, 1.0,
-          std::nullopt},
+          gp::BoundaryCorrections::ExternalCorrection::Upwind, 1.0, 1.0, 1.0},
       direction);
   const auto expected = evolution::dg::subcell::fd::reconstruct(
       fd_package, dg_mesh.slice_away(dim),
@@ -1405,6 +1415,348 @@ void test_reuse_auxiliary_ghost_data() {
       [](const ElementId<3>& /*id*/) { return false; }, true);
 }
 
+// The rigid motion x = Q(t) X + T(t) of the whole periodic brick: a rotation
+// with angular acceleration and an accelerating translation, both started at
+// t = -1 so that the frame is already rotated and translated at the step.
+std::unordered_map<std::string,
+                   std::unique_ptr<domain::FunctionsOfTime::FunctionOfTime>>
+moving_functions_of_time() {
+  std::unordered_map<std::string,
+                     std::unique_ptr<domain::FunctionsOfTime::FunctionOfTime>>
+      result{};
+  result["Rotation"] =
+      std::make_unique<domain::FunctionsOfTime::QuaternionFunctionOfTime<2>>(
+          -1.0, std::array<DataVector, 1>{DataVector{{1.0, 0.0, 0.0, 0.0}}},
+          std::array<DataVector, 3>{
+              {{0.0, 0.0, 0.0}, {0.5, -0.4, 0.9}, {0.1, 0.2, -0.1}}},
+          10.0);
+  result["Translation"] =
+      std::make_unique<domain::FunctionsOfTime::PiecewisePolynomial<2>>(
+          -1.0,
+          std::array<DataVector, 3>{
+              {{0.1, -0.2, 0.05}, {0.3, -0.2, 0.1}, {0.1, 0.05, -0.2}}},
+          10.0);
+  return result;
+}
+
+std::unique_ptr<domain::CoordinateMapBase<Frame::Grid, Frame::Inertial, 3>>
+rigid_motion_map() {
+  using RotScaleTrans = domain::CoordinateMaps::TimeDependent::RotScaleTrans<3>;
+  return domain::make_coordinate_map_base<Frame::Grid, Frame::Inertial>(
+      RotScaleTrans{std::nullopt, "Rotation", "Translation", 100.0, 200.0,
+                    RotScaleTrans::BlockRegion::Inner});
+}
+
+const tnsr::I<DataVector, 3, Frame::Grid>& active_grid_coordinates(
+    const MockRuntimeSystem& runner, const ElementId<3>& id) {
+  return get_tag<evolution::dg::subcell::Tags::ActiveGrid>(runner, id) ==
+                 ActiveGrid::Dg
+             ? get_tag<domain::Tags::Coordinates<3, Frame::Grid>>(runner, id)
+             : get_tag<
+                   evolution::dg::subcell::Tags::Coordinates<3, Frame::Grid>>(
+                   runner, id);
+}
+
+// The mesh velocity Qdot X + Tdot of the rigid motion at grid points,
+// from the functions of time.
+tnsr::I<DataVector, 3> rigid_motion_velocity(
+    const tnsr::I<DataVector, 3, Frame::Grid>& grid_coordinates,
+    const double time,
+    const std::unordered_map<
+        std::string, std::unique_ptr<domain::FunctionsOfTime::FunctionOfTime>>&
+        functions_of_time) {
+  const Matrix rotation_rate =
+      rotation_matrix_deriv<3>(time, *functions_of_time.at("Rotation"));
+  const DataVector translation_rate =
+      functions_of_time.at("Translation")->func_and_deriv(time)[1];
+  tnsr::I<DataVector, 3> result{get<0>(grid_coordinates).size()};
+  for (size_t i = 0; i < 3; ++i) {
+    result.get(i) = translation_rate[i];
+    for (size_t a = 0; a < 3; ++a) {
+      result.get(i) += rotation_rate(i, a) * grid_coordinates.get(a);
+    }
+  }
+  return result;
+}
+
+DataVector packaged_normal_dot_mesh_velocity(const DataVector& mortar_data,
+                                             const size_t face_points) {
+  gp::PackagedFaceData packaged{face_points};
+  REQUIRE(mortar_data.size() == packaged.size());
+  std::copy(mortar_data.begin(), mortar_data.end(), packaged.data());
+  return get(get<gp::Tags::PackagedNormalDotMeshVelocity>(packaged));
+}
+
+// On a moving DG element stopped after its boundary corrections whose
+// neighbor in `direction` uses finite differences (as in check_dg_element):
+// - the mesh velocity of the DG element is the velocity of the rigid motion
+//   from the functions of time;
+// - the signed normal mesh velocity of the DG element's own package is
+//   v . n with its outward unit normal n = sign Q e_dim (from the rotation
+//   matrix of the functions of time), and that of the finite-difference
+//   neighbor's package reconstructed on the DG face is -v . n (the reversed
+//   normal), nonzero;
+// - the whole neighbor package is the package of the face values predicted
+//   with independent Lagrange weights from the DG projection and the
+//   neighbor's cells, with the reversed rotated normal and the velocity of
+//   the rigid motion at the subcell face points, reconstructed onto the DG
+//   face.
+void check_moving_dg_element(
+    const MockRuntimeSystem& runner, const ElementId<3>& id,
+    const Direction<3>& direction, const ElementId<3>& neighbor_id,
+    const std::unordered_map<
+        std::string, std::unique_ptr<domain::FunctionsOfTime::FunctionOfTime>>&
+        functions_of_time) {
+  CAPTURE(id);
+  CAPTURE(direction);
+  REQUIRE(next_action(runner, id) ==
+          index_of<evolution::dg::Actions::DrainAuxiliaryGhostData<3, false>>);
+  REQUIRE(next_action(runner, neighbor_id) ==
+          index_of<evolution::dg::subcell::fd::Actions::TakeTimeStep<
+              Ccz4::fd::SoTimeDerivative>>);
+  const double time = get_tag<::Tags::Time>(runner, id);
+  const Mesh<3>& dg_mesh = get_tag<domain::Tags::Mesh<3>>(runner, id);
+  const auto& grid_coordinates =
+      get_tag<domain::Tags::Coordinates<3, Frame::Grid>>(runner, id);
+  const auto& mesh_velocity =
+      get_tag<domain::Tags::MeshVelocity<3>>(runner, id);
+  REQUIRE(mesh_velocity.has_value());
+  const auto velocity =
+      rigid_motion_velocity(grid_coordinates, time, functions_of_time);
+  for (size_t i = 0; i < 3; ++i) {
+    CHECK_ITERABLE_APPROX(mesh_velocity->get(i), velocity.get(i));
+  }
+
+  const size_t dim = direction.dimension();
+  const Matrix rotation =
+      rotation_matrix<3>(time, *functions_of_time.at("Rotation"));
+  CHECK(std::abs(rotation(0, 0) + rotation(1, 1) + rotation(2, 2) - 3.0) >
+        1.0e-2);
+  const size_t face_index =
+      direction.side() == Side::Upper ? dg_mesh.extents(dim) - 1 : 0;
+  const auto face_velocity =
+      data_on_slice(velocity, dg_mesh.extents(), dim, face_index);
+  const size_t face_points = dg_mesh.slice_away(dim).number_of_grid_points();
+  DataVector expected_normal_velocity{face_points, 0.0};
+  for (size_t i = 0; i < 3; ++i) {
+    expected_normal_velocity +=
+        direction.sign() * rotation(i, dim) * face_velocity.get(i);
+  }
+  CHECK(max(abs(expected_normal_velocity)) > 0.05);
+  const auto& mortar = get_tag<evolution::dg::Tags::MortarData<3>>(runner, id)
+                           .at(DirectionalId<3>{direction, neighbor_id});
+  const auto custom = Approx::custom().epsilon(1.0e-11).scale(1.0);
+  CHECK_ITERABLE_CUSTOM_APPROX(
+      packaged_normal_dot_mesh_velocity(mortar.local().mortar_data.value(),
+                                        face_points),
+      expected_normal_velocity, custom);
+  CHECK_ITERABLE_CUSTOM_APPROX(
+      packaged_normal_dot_mesh_velocity(mortar.neighbor().mortar_data.value(),
+                                        face_points),
+      DataVector{-expected_normal_velocity}, custom);
+
+  // The whole neighbor package.
+  const Mesh<3> subcell_mesh = evolution::dg::subcell::fd::mesh(dg_mesh);
+  const Vars& vars = get_tag<variables_tag>(runner, id);
+  const Vars& neighbor_vars = get_tag<variables_tag>(runner, neighbor_id);
+  const size_t n = subcell_mesh.extents(dim);
+  const double delta = 2.0 / static_cast<double>(n);
+  const Vars projected = evolution::dg::subcell::fd::project(
+      vars, dg_mesh, subcell_mesh.extents());
+  const auto layer = [&](const int k) {
+    if (k >= 0) {
+      const size_t index = direction.side() == Side::Upper
+                               ? n - 1 - static_cast<size_t>(k)
+                               : static_cast<size_t>(k);
+      return data_on_slice(projected, subcell_mesh.extents(), dim, index);
+    }
+    const auto j = static_cast<size_t>(-k - 1);
+    const size_t index = direction.side() == Side::Upper ? j : n - 1 - j;
+    return data_on_slice(neighbor_vars, subcell_mesh.extents(), dim, index);
+  };
+  const std::array<int, 5> cells{{1, 0, -1, -2, -3}};
+  std::array<double, 5> nodes{};
+  for (size_t m = 0; m < 5; ++m) {
+    gsl::at(nodes, m) =
+        1.0 - (static_cast<double>(gsl::at(cells, m)) + 0.5) * delta;
+  }
+  const auto weights = helpers::lagrange_weights(nodes, 1.0);
+  const size_t subcell_face_points =
+      subcell_mesh.extents().slice_away(dim).product();
+  Vars face_values{subcell_face_points, 0.0};
+  for (size_t m = 0; m < 5; ++m) {
+    face_values += gsl::at(weights, m) * layer(gsl::at(cells, m));
+  }
+  // The subcell face points: the tangential cell centers on the face of the
+  // affine element.
+  std::array<double, 3> lower{};
+  std::array<double, 3> upper{};
+  for (size_t d = 0; d < 3; ++d) {
+    gsl::at(lower, d) = min(grid_coordinates.get(d));
+    gsl::at(upper, d) = max(grid_coordinates.get(d));
+  }
+  tnsr::I<DataVector, 3, Frame::Grid> subcell_face_coordinates{
+      subcell_face_points};
+  {
+    const Index<2> face_extents = subcell_mesh.extents().slice_away(dim);
+    for (IndexIterator<2> index(face_extents); index; ++index) {
+      size_t tangential = 0;
+      for (size_t d = 0; d < 3; ++d) {
+        double logical = static_cast<double>(direction.sign());
+        if (d != dim) {
+          logical = -1.0 + (static_cast<double>(index()[tangential]) + 0.5) *
+                               2.0 /
+                               static_cast<double>(face_extents[tangential]);
+          ++tangential;
+        }
+        subcell_face_coordinates.get(d)[index.collapsed_index()] =
+            gsl::at(lower, d) +
+            0.5 * (logical + 1.0) * (gsl::at(upper, d) - gsl::at(lower, d));
+      }
+    }
+  }
+  tnsr::i<DataVector, 3> reversed_normal{subcell_face_points};
+  for (size_t i = 0; i < 3; ++i) {
+    reversed_normal.get(i) = -direction.sign() * rotation(i, dim);
+  }
+  const auto fd_package = gp::package_finite_difference_face(
+      std::move(face_values), reversed_normal,
+      gp::BoundaryCorrections::UpwindGradientProjection{
+          gp::BoundaryCorrections::ExternalCorrection::Upwind, 1.0, 1.0, 1.0},
+      direction,
+      rigid_motion_velocity(subcell_face_coordinates, time, functions_of_time));
+  const auto expected = evolution::dg::subcell::fd::reconstruct(
+      fd_package, dg_mesh.slice_away(dim),
+      subcell_mesh.extents().slice_away(dim),
+      evolution::dg::subcell::fd::ReconstructionMethod::DimByDim);
+  const DataVector& stored = mortar.neighbor().mortar_data.value();
+  REQUIRE(stored.size() == expected.size());
+  double largest_difference = 0.0;
+  for (size_t i = 0; i < stored.size(); ++i) {
+    largest_difference =
+        std::max(largest_difference, std::abs(stored[i] - expected.data()[i]));
+  }
+  CAPTURE(largest_difference);
+  CHECK(largest_difference < 1.0e-11);
+}
+
+// After the production subcell RHS action and before KO dissipation, the
+// non-shifting driver's beta rate is f b + (Q^T v)^A d_A beta. Evaluate the
+// fourth-order stencil directly in the grid axes at the interior cells.
+void check_moving_fd_shift(
+    const MockRuntimeSystem& runner, const ElementId<3>& id,
+    const domain::FunctionsOfTimeMap& functions_of_time) {
+  static_assert(not Ccz4::fd::System::shifting_shift);
+  const auto& state = get_tag<variables_tag>(runner, id);
+  const auto& shift = get<gr::Tags::Shift<DataVector, 3>>(state);
+  const auto& b = get<Ccz4::Tags::AuxiliaryShiftB<DataVector, 3>>(state);
+  const auto& dt_shift = get<::Tags::dt<gr::Tags::Shift<DataVector, 3>>>(
+      get_tag<dt_variables_tag>(runner, id));
+  const auto& mesh = get_tag<evolution::dg::subcell::Tags::Mesh<3>>(runner, id);
+  const double time = get_tag<::Tags::Time>(runner, id);
+  const Matrix rotation =
+      rotation_matrix<3>(time, *functions_of_time.at("Rotation"));
+  const auto velocity = rigid_motion_velocity(
+      active_grid_coordinates(runner, id), time, functions_of_time);
+  const std::array<size_t, 3> strides{
+      {1, mesh.extents(0), mesh.extents(0) * mesh.extents(1)}};
+  double largest_transport = 0.0;
+  for (IndexIterator<3> index(mesh.extents()); index; ++index) {
+    if (index()[0] < 2 or index()[0] + 2 >= mesh.extents(0) or index()[1] < 2 or
+        index()[1] + 2 >= mesh.extents(1) or index()[2] < 2 or
+        index()[2] + 2 >= mesh.extents(2)) {
+      continue;
+    }
+    const size_t p = index.collapsed_index();
+    for (size_t i = 0; i < 3; ++i) {
+      double transport = 0.0;
+      for (size_t a = 0; a < 3; ++a) {
+        const size_t h = gsl::at(strides, a);
+        const auto& beta = shift.get(i);
+        const double dx =
+            gsl::at(element_lengths, a) / static_cast<double>(mesh.extents(a));
+        const double gradient = (8.0 * (beta[p + h] - beta[p - h]) -
+                                 (beta[p + 2 * h] - beta[p - 2 * h])) /
+                                (12.0 * dx);
+        for (size_t j = 0; j < 3; ++j) {
+          transport += rotation(j, a) * velocity.get(j)[p] * gradient;
+        }
+      }
+      largest_transport = std::max(largest_transport, std::abs(transport));
+      CHECK(dt_shift.get(i)[p] ==
+            approx(Ccz4::fd::System::f * b.get(i)[p] + transport)
+                .scale(1.0)
+                .epsilon(1e-11));
+    }
+  }
+  CHECK(largest_transport > 1e-4);
+}
+
+// The DG-FD scheme on the rigidly moving periodic brick (rotation and
+// translation of the whole block): the smooth state (sampled at the grid
+// coordinates, so that it is periodic) through the self-start and two steps
+// of the real hybrid actions. At each step the two DG elements next to the
+// finite-difference elements are checked between their boundary corrections
+// and their finalization (check_moving_dg_element), every exchange is
+// consumed and the time advances.
+void test_moving_exchange() {
+  auto cache = make_cache<Metavariables>(brick(), std::make_unique<Minkowski>(),
+                                         std::nullopt);
+  Domain<3> domain = brick().create_domain();
+  domain.inject_time_dependent_map_for_block(0, rigid_motion_map());
+  get<domain::Tags::Domain<3>>(cache) = std::move(domain);
+  MockRuntimeSystem runner{
+      std::move(cache),
+      tuples::TaggedTuple<domain::Tags::FunctionsOfTimeInitialize>{
+          moving_functions_of_time()}};
+  const auto functions_of_time = moving_functions_of_time();
+  initialize_elements(make_not_null(&runner), brick(), uses_dg);
+  for (const auto& id : all_ids()) {
+    const auto& grid_coordinates = active_grid_coordinates(runner, id);
+    tnsr::I<DataVector, 3> coordinates{get<0>(grid_coordinates).size()};
+    for (size_t i = 0; i < 3; ++i) {
+      coordinates.get(i) = grid_coordinates.get(i);
+    }
+    const Vars state = smooth_state(coordinates);
+    db::mutate<variables_tag>(
+        [&state](const auto vars) { *vars = state; },
+        make_not_null(&ActionTesting::get_databox<component>(
+            make_not_null(&runner), id)));
+  }
+  self_start(make_not_null(&runner), 2);
+  const auto& ids = all_ids();
+  const auto stop_for_check = [&runner](const ElementId<3>& id) {
+    return next_action(runner, id) ==
+           (uses_dg(id)
+                ? index_of<
+                      evolution::dg::Actions::DrainAuxiliaryGhostData<3, false>>
+                : index_of<evolution::dg::subcell::fd::Actions::TakeTimeStep<
+                      Ccz4::fd::SoTimeDerivative>>);
+  };
+  for (size_t steps = 1; steps <= 2; ++steps) {
+    CAPTURE(steps);
+    run_until(make_not_null(&runner), steps == 1 ? 0 : 2, stop_for_check);
+    for (const auto& id : ids) {
+      CHECK(get_tag<evolution::dg::subcell::Tags::ActiveGrid>(runner, id) ==
+            (uses_dg(id) ? ActiveGrid::Dg : ActiveGrid::Subcell));
+    }
+    check_moving_dg_element(runner, ids[1], Direction<3>::upper_xi(), ids[2],
+                            functions_of_time);
+    check_moving_dg_element(runner, ids[0], Direction<3>::lower_xi(), ids[3],
+                            functions_of_time);
+    for (const auto& id : ids) {
+      if (not uses_dg(id)) {
+        REQUIRE(ActionTesting::next_action_if_ready<component>(
+            make_not_null(&runner), id));
+        check_moving_fd_shift(runner, id, functions_of_time);
+      }
+    }
+    run_until(make_not_null(&runner), steps == 1 ? 1 : 0,
+              completed(runner, steps));
+    check_inboxes_empty(runner);
+  }
+}
+
 void register_classes() {
   domain::creators::register_derived_with_charm();
   register_factory_classes_with_charm<Metavariables>();
@@ -1412,6 +1764,7 @@ void register_classes() {
   register_classes_with_charm<Filters::runtime::None<3, variables_tags>>();
   Ccz4::fd::register_derived_with_charm();
   ConstraintDamping::register_derived_with_charm();
+  domain::FunctionsOfTime::register_derived_with_charm();
 }
 
 // [[TimeOut, 10]]
@@ -1422,6 +1775,15 @@ SPECTRE_TEST_CASE(
   test_minkowski(1);
   test_smooth_state();
   test_external_boundaries();
+}
+
+// [[TimeOut, 20]]
+SPECTRE_TEST_CASE(
+    "Unit.Evolution.Systems.Ccz4.GradientProjection.HybridStepActions."
+    "MovingExchange",
+    "[Unit][Evolution]") {
+  register_classes();
+  test_moving_exchange();
 }
 
 // [[TimeOut, 10]]

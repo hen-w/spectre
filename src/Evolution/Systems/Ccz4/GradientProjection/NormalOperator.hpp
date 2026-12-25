@@ -125,9 +125,14 @@ void apply_normal_matrix(gsl::not_null<VelocityVector*> result_w,
  * \f$s=\phi m\f$ all speeds and the absolute matrix scale by \f$1/s\f$.
  *
  * It is an `ERROR` if \f$f\f$, \f$\alpha\f$ or \f$\phi\f$ is not positive.
- * The characteristic transform is evaluated without speed-gap or denominator
- * guards and without regularization, including near sonic points and coupled
- * characteristic-speed collisions.
+ * The face flux uses no speed-gap cutoff or rank diagnostic.
+ * `characteristic_fields` and `normal_fields_from_characteristic_fields`
+ * resolve the individual eigenvectors through the explicit Sylvester
+ * solutions, which divide by the products of the differences between the
+ * \f$\Theta\f$ or lapse speeds and the longitudinal shift speeds: they are
+ * defined where the individual couplings exist. The face flux and
+ * `apply_sign` act on whole eigenspaces. The face flux is defined wherever
+ * \f$A_n\f$ is diagonalizable, including repeated and zero speeds.
  *
  * The order of the 23 characteristic fields is: transverse-traceless
  * \f$(+,-)\f$ for the two polarizations; for each of the two tangent
@@ -169,14 +174,12 @@ class NormalCharacteristics {
    * propagating, three structural \f$\hat\Gamma-b\f$ zeros) and twenty
    * stationary modes \f$J(-Kt)+(0,t)\f$, where \f$K\f$ solves
    * \f$M(Kt)=F(0,t)\f$ with no \f$\hat\Gamma-b\f$ characteristic content
-   * (solvable because the \f$\hat\Gamma\f$ and \f$b\f$ rows of \f$F\f$ are
-   * equal). The forward transform is \f$c=T(z+Kt)\f$ together with \f$t\f$,
-   * where \f$T\f$ is `characteristic_fields`; \f$A_n\f$ maps the amplitudes
-   * \f$(c,t)\f$ to \f$(\lambda c,0)\f$. The coupling \f$Kt\f$ is evaluated by
-   * closed-form sector solves in the isotropic frame (block adjugates over
-   * the products of the paired speeds; no individual characteristic speed is
-   * divided by). `normal` must be the covector this decomposition was
-   * constructed with.
+   * and no component in any additional zero-speed normal eigenspace.
+   * It is given by the group inverse \f$Kt=M^\sharp F(0,t)\f$. On a complete
+   * characteristic basis, the forward transform is \f$c=T(z+Kt)\f$ together
+   * with \f$t\f$, where \f$T\f$ is `characteristic_fields`. The symbol
+   * maps these amplitudes to \f$(\lambda c,0)\f$. Use the same `normal`
+   * as in the constructor.
    */
   void full_characteristic_fields(gsl::not_null<NormalSubspaceVector*> fields,
                                   gsl::not_null<GradientVector*> tangential,
@@ -199,29 +202,50 @@ class NormalCharacteristics {
 
   /*!
    * \brief The dissipation
-   * \f$(D|A_n|+\sigma_pP_p+\sigma_tP_t+\sigma_gP_g)(\Delta w,\Delta q)\f$ of
-   * a full 43-component jump: characteristic upwinding scaled by \f$D\f$ plus
-   * scalar penalties on the full first-order characteristic jumps.
+   * \f$(D|A_n+v_nI|+\sigma_pP_p+\sigma_tP_t+\sigma_gP_g)(\Delta w,\Delta q)\f$
+   * of a full 43-component jump: characteristic upwinding of the grid-time
+   * symbol scaled by \f$D\f$ plus scalar penalties on the three families of
+   * first-order characteristic jumps.
    *
-   * \details The operators \f$P_p\f$, \f$P_t\f$ and \f$P_g\f$ are the
-   * spectral projectors of \f$A_n\f$ onto its twenty propagating modes, its
-   * twenty stationary modes carrying tangential-gradient mismatch and its
-   * three stationary \f$\hat\Gamma-b\f$ modes (see
-   * `full_characteristic_fields`); \f$P_p+P_t+P_g=I_{43}\f$. The general
-   * evaluation is the full forward transform, the diagonal weights
-   * \f$d_k=(D|\lambda_k|+\sigma_p)c_k\f$ on the propagating entries,
-   * \f$d_k=\sigma_gc_k\f$ on the kernel entries and \f$\sigma_t\f$ on the
-   * tangential amplitudes, and the inverse transform. Two algebraically
-   * exact shortcuts avoid the stationary coupling: equal
-   * \f$\sigma_p=\sigma_t=\sigma_g\f$ give \f$D|A_n|+\sigma_pI_{43}\f$
-   * through the sign route on `flux`, and equal \f$\sigma_p=\sigma_t\f$ add
-   * \f$(\sigma_g-\sigma_p)P_g\f$ to that through the closed-form
-   * \f$\hat\Gamma-b\f$ kernel projector, whose amplitudes depend only on
-   * \f$\Delta\hat\Gamma-\Delta b\f$. `flux` must be `normal_flux` of the
-   * same jump at the same state and the same `normal` passed here; it is
-   * not used on the general path. The grouping of the stationary modes
-   * assumes the non-advective shift driver
-   * (`Ccz4::fd::System::shifting_shift == false`).
+   * \details Split the jump as \f$Y=Jz+(0,t)\f$ with \f$z=(\Delta w,r)\f$,
+   * \f$\Delta q_i=n_ir+t_i\f$ and \f$\sum_in^it_i=0\f$, so that
+   * \f$A_nY=J\,FY\f$ with \f$FY=Mz+Bt\f$, \f$Bt=F(0,t)\f$. Let \f$M^\sharp\f$
+   * be the inverse of \f$M\f$ on its eigenvectors of nonzero speed and zero on
+   * its eigenvectors of zero speed (including the \f$\hat\Gamma-b\f$ kernel).
+   * Where \f$A_n\f$ is diagonalizable its eigenvectors are the embedded
+   * eigenvectors \f$JR_k\f$ of \f$M\f$ (twenty propagating modes, also those
+   * of zero speed, and three \f$\hat\Gamma-b\f$ kernel modes) and the twenty
+   * stationary modes \f$J(-M^\sharp Bt)+(0,t)\f$ carrying tangential-gradient
+   * mismatch; \f$P_p\f$, \f$P_g\f$ and \f$P_t\f$ are the projectors onto these
+   * three families, \f$P_p+P_t+P_g=I_{43}\f$. With the normal mesh velocity
+   * \f$v_n=v^in_i\f$ the weights are \f$w(\lambda_k)=D|\lambda_k+v_n|+
+   * \sigma_p\f$ on the propagating modes, \f$w_g=D|v_n|+\sigma_g\f$ on the
+   * kernel modes and \f$w_t=D|v_n|+\sigma_t\f$ on the stationary modes. The
+   * central part \f$A_n+v_nI\f$ is not applied here. The grouping of the
+   * stationary modes assumes the non-advective shift driver
+   * (`Ccz4::fd::System::shifting_shift == false`). `flux` must be
+   * `normal_flux` of the same jump at the same state and the same `normal`
+   * passed here.
+   *
+   * The absolute-value part is
+   * \f$D(|v_n|Y+Jg(M)FY)\f$ with
+   * \f$g(\lambda)=(|\lambda+v_n|-|v_n|)/\lambda\f$. At zero mesh velocity
+   * `apply_sign` gives the normal contribution. The family penalties add
+   * \f$\sigma_tY+(\sigma_p-\sigma_t)J(z+M^\sharp Bt)
+   * +(\sigma_g-\sigma_p)P_gY\f$. The group inverse acts on the tangential
+   * coupling only. A purely normal jump therefore keeps its family weight
+   * even as a propagating speed approaches zero.
+   *
+   * Both normal matrix functions are evaluated in the partially decoupled
+   * fields, using divided differences between the driven longitudinal-shift
+   * modes and their drivers. Within a relative-sign branch the divided
+   * difference of \f$g\f$ is either zero or \f$2|v_n|/(ab)\f$. Across the
+   * crossing it uses a ratio of distances to \f$-v_n\f$. The group inverse
+   * uses \f$r(0)=0\f$ and \f$r(a)=1/a\f$ otherwise. Its divided difference
+   * is \f$-1/(ab)\f$ for two nonzero speeds and \f$1/a^2\f$ for a
+   * longitudinal-shift speed \f$a\f$ driven by a zero-speed mode. This
+   * retains the family labels at complete repeated and zero eigenspaces
+   * without a numerical speed threshold.
    */
   void apply_upwind_and_penalties(gsl::not_null<VelocityVector*> result_w,
                                   gsl::not_null<GradientVector*> result_q,
@@ -230,7 +254,8 @@ class NormalCharacteristics {
                                   const GradientVector& jump_q,
                                   const NormalSubspaceVector& flux,
                                   double upwind_factor, double sigma_p,
-                                  double sigma_t, double sigma_g) const;
+                                  double sigma_t, double sigma_g,
+                                  double normal_mesh_velocity = 0.0) const;
 
   /// Whether the given characteristic field is in the structural kernel.
   static bool is_kernel_field(size_t index);
@@ -247,8 +272,7 @@ class NormalCharacteristics {
       const std::array<double, 4>& theta_coupling,
       const std::array<double, 4>& lapse_coupling) const;
   // The isotropic components of the stationary coupling Kt of a tangential
-  // gradient jump, from the closed-form sector solves of M(Kt) = F(0,t) with
-  // zero kernel characteristic content.
+  // gradient jump, from the group inverse of the reduced normal symbol.
   NormalSubspaceVector isotropic_stationary_coupling(
       const std::array<double, 3>& normal,
       const GradientVector& tangential) const;
@@ -259,6 +283,15 @@ class NormalCharacteristics {
                           const std::array<double, 3>& normal,
                           const VelocityVector& jump_w, double weight) const;
 
+  // The normal part of the shifted absolute value, g(M) F Y.
+  NormalSubspaceVector apply_relative_upwind(const NormalSubspaceVector& flux,
+                                             double normal_mesh_velocity) const;
+
+  template <typename Weight, typename DividedDifference>
+  NormalSubspaceVector apply_isotropic_weights(
+      const NormalSubspaceVector& input, const Weight& weight,
+      const DividedDifference& divided_difference) const;
+
   // Coefficients for resolving individual eigenvectors. Only callers that
   // need individual fields require these potentially singular coefficients.
   std::array<std::array<double, 4>, 2> individual_shift_couplings() const;
@@ -266,7 +299,7 @@ class NormalCharacteristics {
   LogMetricChart chart_;
   Matrix3 sqrt_metric_{};
   Matrix3 inverse_sqrt_metric_{};
-  std::array<double, 3> shift_{};
+  PotentialVector potentials_{};
   std::array<double, 3> unit_normal_{};
   std::array<double, 3> tangent_1_{};
   std::array<double, 3> tangent_2_{};

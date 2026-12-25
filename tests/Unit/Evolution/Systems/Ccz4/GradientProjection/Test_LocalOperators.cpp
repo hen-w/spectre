@@ -39,6 +39,7 @@
 #include "Evolution/Systems/Ccz4/GradientProjection/Chart.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/LocalOperators.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/PrepareChartFields.hpp"
+#include "Evolution/Systems/Ccz4/GradientProjection/ShellTestHelpers.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/Tags.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/TestHelpers.hpp"
 #include "Framework/TestHelpers.hpp"
@@ -328,43 +329,14 @@ void test_serialization_and_mesh_check(const Geometry& geometry) {
                     Catch::Matchers::ContainsSubstring(only_on_shells));
 }
 
-struct ShellGeometry {
-  Geometry geometry;
-  tnsr::I<DataVector, 3, Frame::Inertial> inertial;
-  bool linear;
-};
-
-// An element of a spherical shell 1.2 <= r <= 3.1 with the map of the
-// NonconformingSphericalShells domain creator.
-ShellGeometry make_shell_geometry(
-    const size_t radial_size, const size_t l_max,
-    const domain::CoordinateMaps::Distribution distribution) {
-  using Interval = domain::CoordinateMaps::Interval;
-  using Identity2D = domain::CoordinateMaps::Identity<2>;
-  const double inner = 1.2;
-  const double outer = 3.1;
-  ShellGeometry result{};
-  Geometry& geometry = result.geometry;
-  geometry.mesh =
-      Mesh<3>{{{radial_size, l_max + 1, 2 * l_max + 1}},
-              {{Spectral::Basis::Legendre, Spectral::Basis::SphericalHarmonic,
-                Spectral::Basis::SphericalHarmonic}},
-              {{Spectral::Quadrature::GaussLobatto, Spectral::Quadrature::Gauss,
-                Spectral::Quadrature::Equiangular}}};
-  geometry.logical = logical_coordinates(geometry.mesh);
-  const auto map =
-      domain::make_coordinate_map<Frame::ElementLogical, Frame::Inertial>(
-          domain::CoordinateMaps::ProductOf2Maps<Interval, Identity2D>{
-              Interval{-1.0, 1.0, inner, outer, distribution, 0.0},
-              Identity2D{}},
-          domain::CoordinateMaps::SphericalToCartesianPfaffian{});
-  result.inertial = map(geometry.logical);
-  geometry.inverse_jacobian = map.inv_jacobian(geometry.logical);
-  geometry.det_inverse_jacobian = determinant(geometry.inverse_jacobian);
-  geometry.exact_volume = 4.0 * M_PI / 3.0 * (cube(outer) - cube(inner));
-  result.linear = distribution == domain::CoordinateMaps::Distribution::Linear;
-  return result;
-}
+using TestHelpers::Ccz4GradientProjection::make_reference_projector;
+using TestHelpers::Ccz4GradientProjection::make_shell_geometry;
+using TestHelpers::Ccz4GradientProjection::native_nodal_filter;
+using TestHelpers::Ccz4GradientProjection::reference_retained_basis;
+using TestHelpers::Ccz4GradientProjection::ReferenceProjector;
+using TestHelpers::Ccz4GradientProjection::shell_filter_groups;
+using TestHelpers::Ccz4GradientProjection::ShellGeometry;
+using TestHelpers::Ccz4GradientProjection::stf_matrices;
 
 // The shell geometry with smooth non-separable perturbations of the inverse
 // Jacobian and, independently, of its determinant. These are not the
@@ -735,6 +707,79 @@ void test_shell_angular_operators(const size_t l_max,
     CHECK(projection == approx(in_kernel ? 1.0 : 0.0));
     ++index;
   }
+}
+
+// The angular eigensystem of the separable shell fit, against the Gram
+// matrix and stiffness assembled here from the angular synthesis, the cached
+// derivatives and the Spherepack integration weights: Z^T G Z = I and
+// Z^T K Z = diag(lambda), the leading kernel_size columns spanning exactly
+// the angular derivative kernel of the native derivatives (with its extra
+// discrete null modes, so kernel_size > 1) with lambda = 0, positive
+// ascending eigenvalues on the complement, and SZ and TZ.
+void test_shell_angular_eigensystem(const size_t l_max) {
+  CAPTURE(l_max);
+  const gp::ShellAngularOperators& angular = gp::shell_angular_operators(l_max);
+  const gp::ShellAngularEigensystem& eigensystem =
+      gp::shell_angular_eigensystem(l_max);
+  CHECK(&eigensystem == &gp::shell_angular_eigensystem(l_max));
+  CHECK(eigensystem.l_max == l_max);
+  const size_t harmonics = square(l_max + 1);
+  const size_t angular_size = angular.synthesis.rows();
+  const size_t kernel_size = eigensystem.kernel_size;
+  CHECK(kernel_size == expected_nullity(l_max));
+  CHECK(kernel_size == angular.kernel.columns());
+  CHECK(kernel_size > 1);
+  const Matrix& z = eigensystem.coefficients;
+  REQUIRE(z.rows() == harmonics);
+  REQUIRE(z.columns() == harmonics);
+  const std::vector<double>& weights =
+      ylm::get_spherepack_cache(l_max).integration_weights();
+  Matrix weight(angular_size, angular_size, 0.0);
+  for (size_t j = 0; j < angular_size; ++j) {
+    weight(j, j) = weights[j];
+  }
+  const Matrix gram =
+      Matrix{blaze::trans(angular.synthesis) * weight * angular.synthesis};
+  Matrix stiffness(harmonics, harmonics, 0.0);
+  for (size_t b = 0; b < 2; ++b) {
+    const Matrix derivative =
+        blaze::submatrix(angular.trial_derivatives, b * angular_size, 0,
+                         angular_size, harmonics);
+    stiffness += blaze::trans(derivative) * weight * derivative;
+  }
+  const Matrix z_gram = Matrix{blaze::trans(z) * gram * z};
+  const Matrix z_stiffness = Matrix{blaze::trans(z) * stiffness * z};
+  const double largest = max(eigensystem.eigenvalues);
+  Matrix identity(harmonics, harmonics, 0.0);
+  Matrix diagonal(harmonics, harmonics, 0.0);
+  for (size_t k = 0; k < harmonics; ++k) {
+    identity(k, k) = 1.0;
+    diagonal(k, k) = eigensystem.eigenvalues[k];
+    if (k < kernel_size) {
+      CHECK(eigensystem.eigenvalues[k] == 0.0);
+    } else {
+      CHECK(eigensystem.eigenvalues[k] > 0.0);
+      if (k > kernel_size) {
+        CHECK(eigensystem.eigenvalues[k] >= eigensystem.eigenvalues[k - 1]);
+      }
+    }
+  }
+  CHECK(max_abs(Matrix{z_gram - identity}) < 1.0e-11);
+  CHECK(max_abs(Matrix{z_stiffness - diagonal}) < 1.0e-11 * largest);
+  // The kernel columns span the angular derivative kernel: the G-orthogonal
+  // projection onto them reproduces every kernel vector.
+  const Matrix kernel_columns =
+      blaze::submatrix(z, 0, 0, harmonics, kernel_size);
+  const Matrix projected = Matrix{
+      kernel_columns * blaze::trans(kernel_columns) * gram * angular.kernel};
+  CHECK(max_abs(Matrix{projected - angular.kernel}) < 1.0e-11);
+  CHECK(max_abs(Matrix{angular.trial_derivatives * kernel_columns}) <
+        1.0e-11 * max_abs(angular.trial_derivatives));
+  CHECK(max_abs(Matrix{eigensystem.synthesis - angular.synthesis * z}) <
+        1.0e-13 * max_abs(eigensystem.synthesis));
+  CHECK(max_abs(Matrix{eigensystem.trial_derivatives -
+                       angular.trial_derivatives * z}) <
+        1.0e-13 * max_abs(eigensystem.trial_derivatives));
 }
 
 void test_shell_construction(const ShellGeometry& shell,
@@ -1108,151 +1153,6 @@ void test_shell_completion(const ShellGeometry& shell,
   }
 }
 
-// The 6 x 5 decoding and 5 x 6 encoding matrices between the trace-free
-// coordinates and the tnsr::ii storage, from stf_decode and stf_encode.
-std::pair<Matrix, Matrix> stf_matrices() {
-  using structure = tnsr::ii<DataVector, 3>::structure;
-  const auto indices = structure::storage_to_tensor_index();
-  Matrix decode(6, 5);
-  Matrix encode(5, 6);
-  for (size_t a = 0; a < 5; ++a) {
-    std::array<double, 5> unit{};
-    gsl::at(unit, a) = 1.0;
-    const gp::Matrix3 decoded = gp::stf_decode(unit.data());
-    for (size_t s = 0; s < 6; ++s) {
-      decode(s, a) = decoded(indices[s][0], indices[s][1]);
-    }
-  }
-  for (size_t s = 0; s < 6; ++s) {
-    gp::Matrix3 unit_tensor(0.0);
-    unit_tensor(indices[s][0], indices[s][1]) = 1.0;
-    unit_tensor(indices[s][1], indices[s][0]) = 1.0;
-    const auto encoded = gp::stf_encode(unit_tensor);
-    for (size_t a = 0; a < 5; ++a) {
-      encode(a, s) = gsl::at(encoded, a);
-    }
-  }
-  return {decode, encode};
-}
-
-// The native nodal filter of the given rank on the Cartesian components
-// (rank two: the trace-free coordinates), built independently of the
-// production cache: Spherepack analysis, I + Delta from fill_filter and
-// synthesis applied to every unit nodal vector. Row and column j + n_Omega c.
-Matrix native_nodal_filter(const size_t rank, const size_t l_max,
-                           const size_t modes_to_kill) {
-  const auto& ylm = ylm::get_spherepack_cache(l_max);
-  const size_t angular_size = ylm.physical_size();
-  const size_t spectral_size = ylm.spectral_size();
-  const size_t storage_components = rank == 0 ? 1 : (rank == 1 ? 3 : 6);
-  SimpleSparseMatrix delta{};
-  const auto normalization =
-      ylm::TensorYlm::CoefficientNormalization::Spherepack;
-  if (rank == 0) {
-    ylm::TensorYlm::fill_filter<Scalar<DataVector>::structure>(
-        make_not_null(&delta), l_max, modes_to_kill, std::nullopt,
-        normalization);
-  } else if (rank == 1) {
-    ylm::TensorYlm::fill_filter<tnsr::i<DataVector, 3>::structure>(
-        make_not_null(&delta), l_max, modes_to_kill, std::nullopt,
-        normalization);
-  } else {
-    ylm::TensorYlm::fill_filter<tnsr::ii<DataVector, 3>::structure>(
-        make_not_null(&delta), l_max, modes_to_kill, std::nullopt,
-        normalization);
-  }
-  const size_t size = storage_components * angular_size;
-  Matrix storage_filter(size, size);
-  std::vector<double> spectral(storage_components * spectral_size);
-  for (size_t column = 0; column < size; ++column) {
-    for (size_t s = 0; s < storage_components; ++s) {
-      DataVector values{angular_size, 0.0};
-      if (column / angular_size == s) {
-        values[column % angular_size] = 1.0;
-      }
-      const DataVector coefficients = ylm.phys_to_spec(values);
-      for (size_t k = 0; k < spectral_size; ++k) {
-        spectral[k + spectral_size * s] = coefficients[k];
-      }
-    }
-    std::vector<double> filtered_spectral = spectral;
-    delta.increment_multiply_on_right(make_not_null(&filtered_spectral), 0, 1,
-                                      spectral, 0, 1);
-    for (size_t s = 0; s < storage_components; ++s) {
-      DataVector coefficients{spectral_size};
-      for (size_t k = 0; k < spectral_size; ++k) {
-        coefficients[k] = filtered_spectral[k + spectral_size * s];
-      }
-      const DataVector values = ylm.spec_to_phys(coefficients);
-      for (size_t j = 0; j < angular_size; ++j) {
-        storage_filter(j + angular_size * s, column) = values[j];
-      }
-    }
-  }
-  if (rank < 2) {
-    return storage_filter;
-  }
-  const auto [decode, encode] = stf_matrices();
-  Matrix result(5 * angular_size, 5 * angular_size, 0.0);
-  for (size_t a = 0; a < 5; ++a) {
-    for (size_t b = 0; b < 5; ++b) {
-      for (size_t s = 0; s < 6; ++s) {
-        for (size_t s2 = 0; s2 < 6; ++s2) {
-          const double factor = encode(a, s) * decode(s2, b);
-          if (factor != 0.0) {
-            blaze::submatrix(result, a * angular_size, b * angular_size,
-                             angular_size, angular_size) +=
-                factor * blaze::submatrix(storage_filter, s * angular_size,
-                                          s2 * angular_size, angular_size,
-                                          angular_size);
-          }
-        }
-      }
-    }
-  }
-  return result;
-}
-
-// A W-orthonormal basis of the range of a nodal filter with `components`
-// components, from the eigenvectors of W^{1/2} N W^{-1/2}, which must be
-// symmetric with eigenvalues 0 and 1.
-Matrix reference_retained_basis(const Matrix& nodal_filter,
-                                const size_t l_max) {
-  const std::vector<double>& weights =
-      ylm::get_spherepack_cache(l_max).integration_weights();
-  const size_t angular_size = weights.size();
-  const size_t size = nodal_filter.rows();
-  Matrix weighted(size, size);
-  for (size_t column = 0; column < size; ++column) {
-    for (size_t row = 0; row < size; ++row) {
-      weighted(row, column) = std::sqrt(weights[row % angular_size]) *
-                              nodal_filter(row, column) /
-                              std::sqrt(weights[column % angular_size]);
-    }
-  }
-  const Matrix antisymmetric = weighted - blaze::trans(weighted);
-  CHECK(max_abs(antisymmetric) < 1e-11);
-  Matrix symmetric = 0.5 * (weighted + blaze::trans(weighted));
-  blaze::DynamicVector<double> eigenvalues(size);
-  blaze::syev(symmetric, eigenvalues, 'V', 'L');
-  std::vector<size_t> retained{};
-  for (size_t k = 0; k < size; ++k) {
-    CHECK(std::min(std::abs(eigenvalues[k]), std::abs(eigenvalues[k] - 1.0)) <
-          1e-11);
-    if (eigenvalues[k] > 0.5) {
-      retained.push_back(k);
-    }
-  }
-  Matrix result(size, retained.size());
-  for (size_t a = 0; a < retained.size(); ++a) {
-    for (size_t row = 0; row < size; ++row) {
-      result(row, a) =
-          symmetric(row, retained[a]) / std::sqrt(weights[row % angular_size]);
-    }
-  }
-  return result;
-}
-
 // The production retained angular spaces agree with the independently built
 // native nodal filters: the production bases are W-orthonormal and span the
 // range of the native filter.
@@ -1337,11 +1237,6 @@ void test_shell_filter_angular_spaces(const size_t l_max,
   }
 }
 
-// The groups of the shell velocity filter: (first field, number of
-// components, rank).
-const std::array<std::array<size_t, 3>, 5> shell_filter_groups{
-    {{{0, 5, 2}}, {{5, 1, 0}}, {{6, 1, 0}}, {{7, 3, 1}}, {{10, 3, 1}}}};
-
 using FilterFields = std::array<DataVector, gp::number_of_shell_filter_fields>;
 
 FilterFields random_filter_fields(const gsl::not_null<std::mt19937*> gen,
@@ -1386,91 +1281,10 @@ FilterFields difference(const FilterFields& x, const FilterFields& y) {
   return result;
 }
 
-// The dense reference projectors of one group: the M-orthonormal factor Q of
-// the weighted QR of the basis of S_A, ordered with the lower radial degrees
-// first, and the replicated square root of the mass. Rows c N + p.
-struct ReferenceProjector {
-  Matrix q;
-  size_t lower_size;
-  DataVector sqrt_mass;
-};
-
-ReferenceProjector make_reference_projector(const Mesh<3>& mesh,
-                                            const DataVector& mass,
-                                            const Matrix& angular_basis) {
-  const size_t n = mesh.number_of_grid_points();
-  const size_t radial_size = mesh.extents(0);
-  const size_t angular_size = n / radial_size;
-  const size_t components = angular_basis.rows() / angular_size;
-  const size_t dimension = angular_basis.columns();
-  const Matrix& radial_vandermonde =
-      Spectral::modal_to_nodal_matrix(mesh.slice_through(0));
-  ReferenceProjector result{};
-  result.sqrt_mass = DataVector{components * n};
-  for (size_t c = 0; c < components; ++c) {
-    for (size_t p = 0; p < n; ++p) {
-      result.sqrt_mass[p + n * c] = std::sqrt(mass[p]);
-    }
-  }
-  Matrix weighted_basis(components * n, radial_size * dimension);
-  for (size_t k = 0; k < radial_size; ++k) {
-    for (size_t a = 0; a < dimension; ++a) {
-      for (size_t c = 0; c < components; ++c) {
-        for (size_t j = 0; j < angular_size; ++j) {
-          for (size_t i = 0; i < radial_size; ++i) {
-            const size_t row = i + radial_size * j + n * c;
-            weighted_basis(row, a + dimension * k) =
-                result.sqrt_mass[row] * radial_vandermonde(i, k) *
-                angular_basis(j + angular_size * c, a);
-          }
-        }
-      }
-    }
-  }
-  Matrix upper_triangular{};
-  blaze::qr(weighted_basis, result.q, upper_triangular);
-  result.lower_size = (radial_size - 1) * dimension;
-  return result;
-}
-
-// Pi_0 x + gain (Pi_A - Pi_0) x for the group values x.
-DataVector reference_filter(const ReferenceProjector& projector,
-                            const DataVector& x, const double gain) {
-  const blaze::DynamicVector<double> weighted = projector.sqrt_mass * x;
-  blaze::DynamicVector<double> coefficients =
-      blaze::trans(projector.q) * weighted;
-  for (size_t k = projector.lower_size; k < coefficients.size(); ++k) {
-    coefficients[k] *= gain;
-  }
-  const blaze::DynamicVector<double> projected = projector.q * coefficients;
-  DataVector result{x.size()};
-  for (size_t row = 0; row < x.size(); ++row) {
-    result[row] = projected[row] / projector.sqrt_mass[row];
-  }
-  return result;
-}
-
 FilterFields reference_filter(const std::array<ReferenceProjector, 3>& ranks,
                               const FilterFields& x, const double gain) {
-  const size_t n = x[0].size();
-  FilterFields result{};
-  for (const auto& [first, components, rank] : shell_filter_groups) {
-    DataVector group{components * n};
-    for (size_t c = 0; c < components; ++c) {
-      for (size_t p = 0; p < n; ++p) {
-        group[p + n * c] = gsl::at(x, first + c)[p];
-      }
-    }
-    const DataVector filtered_group =
-        reference_filter(gsl::at(ranks, rank), group, gain);
-    for (size_t c = 0; c < components; ++c) {
-      gsl::at(result, first + c) = DataVector{n};
-      for (size_t p = 0; p < n; ++p) {
-        gsl::at(result, first + c)[p] = filtered_group[p + n * c];
-      }
-    }
-  }
-  return result;
+  return TestHelpers::Ccz4GradientProjection::reference_filter(
+      ranks, shell_filter_groups, x, gain);
 }
 
 template <typename Filter>
@@ -1495,8 +1309,10 @@ void test_shell_velocity_filter(const ShellGeometry& shell,
                                      modes_to_kill};
   CHECK(operators.shell_angular_modes_to_kill() == modes_to_kill);
   const DataVector& mass = operators.mass();
-  const gp::GeneralShellFilter general{mesh, mass, modes_to_kill};
-  const gp::SeparableShellFilter separable{mesh, mass, modes_to_kill};
+  const gp::ShellFilter general{mesh, mass, modes_to_kill,
+                                gp::ShellFilter::Policy::General};
+  const gp::ShellFilter separable{mesh, mass, modes_to_kill,
+                                  gp::ShellFilter::Policy::Separable};
   test_serialization(general);
   test_serialization(separable);
   if (deformed) {
@@ -1569,6 +1385,17 @@ void test_shell_velocity_filter(const ShellGeometry& shell,
               difference(reference_filter(references, reference_projected, 0.0),
                          reference_lower)) < 1e-12 * scale);
   }
+  // The operators of a general moving geometry: the fit of the constructor
+  // and always the general evaluation of the shell filters, also for a
+  // separable mass.
+  const gp::LocalOperators general_geometry{
+      mesh, shell.geometry.inverse_jacobian,
+      shell.geometry.det_inverse_jacobian, modes_to_kill,
+      gp::LocalOperators::ShellFilterPolicy::General};
+  CHECK(general_geometry.mass() == operators.mass());
+  CHECK(general_geometry.derivative_kernel() == operators.derivative_kernel());
+  CHECK((general_geometry == operators) == deformed);
+  test_serialization(general_geometry);
   double reference_difference = 0.0;
   for (const double gain : {0.0, 0.1, 1.0}) {
     CAPTURE(gain);
@@ -1577,27 +1404,23 @@ void test_shell_velocity_filter(const ShellGeometry& shell,
     reference_difference =
         std::max(reference_difference,
                  max_abs(difference(result, expected)) / max_abs(expected));
-    // Through LocalOperators: the explicit evaluations, and the dispatching
-    // entry point, which must select the separable evaluation exactly when
-    // the mass separability residual is at roundoff.
-    FilterFields through_operators = x;
-    operators.apply_shell_filter_general(
-        pointers(make_not_null(&through_operators)), gain);
-    CHECK(through_operators == result);
-    FilterFields through_separable = x;
-    operators.apply_shell_filter_separable(
-        pointers(make_not_null(&through_separable)), gain);
-    CHECK(through_separable == filtered(separable, x, gain));
+    // The reference geometry selects the separable evaluation only when
+    // its mass separates to roundoff. The general geometry always uses all
+    // nodal weights.
     FilterFields through_dispatch = x;
     operators.apply_shell_filter(pointers(make_not_null(&through_dispatch)),
                                  gain);
     if (deformed) {
       CHECK(operators.shell_mass_separability_residual() > 0.01);
-      CHECK(through_dispatch == through_operators);
+      CHECK(through_dispatch == result);
     } else {
       CHECK(operators.shell_mass_separability_residual() <= 1.0e-13);
-      CHECK(through_dispatch == through_separable);
+      CHECK(through_dispatch == filtered(separable, x, gain));
     }
+    FilterFields through_general_geometry = x;
+    general_geometry.apply_shell_filter(
+        pointers(make_not_null(&through_general_geometry)), gain);
+    CHECK(through_general_geometry == result);
     // Contraction, summed over the groups.
     const FilterFields top = difference(projected, lower);
     CHECK(inner(mass, result, result) ==
@@ -1609,6 +1432,43 @@ void test_shell_velocity_filter(const ShellGeometry& shell,
   }
   CAPTURE(reference_difference);
   CHECK(reference_difference < 1e-12);
+  // The angular projection of the potentials: the reference at unit gain on
+  // the potential groups; the general evaluation for the general geometry,
+  // the evaluation of the filter for the constructor.
+  {
+    std::array<DataVector, gp::number_of_potentials> potentials{};
+    for (size_t k = 0; k < potentials.size(); ++k) {
+      gsl::at(potentials, k) = gsl::at(x, k);
+    }
+    const auto potential_pointers = [](auto* values) {
+      return std::apply(
+          [](auto&... field) {
+            return gp::ShellPotentialFields{make_not_null(&field)...};
+          },
+          *values);
+    };
+    const auto expected = TestHelpers::Ccz4GradientProjection::reference_filter(
+        references, TestHelpers::Ccz4GradientProjection::shell_potential_groups,
+        potentials, 1.0);
+    auto through_general_geometry = potentials;
+    general_geometry.apply_shell_angular_projection(
+        potential_pointers(&through_general_geometry));
+    auto through_general = potentials;
+    general.project_angular(potential_pointers(&through_general));
+    CHECK(through_general_geometry == through_general);
+    auto through_operators = potentials;
+    operators.apply_shell_angular_projection(
+        potential_pointers(&through_operators));
+    auto through_separable = potentials;
+    separable.project_angular(potential_pointers(&through_separable));
+    CHECK(through_operators ==
+          (deformed ? through_general : through_separable));
+    for (size_t k = 0; k < potentials.size(); ++k) {
+      CHECK_ITERABLE_CUSTOM_APPROX(
+          gsl::at(through_general_geometry, k), gsl::at(expected, k),
+          Approx::custom().epsilon(1.0e-12).scale(max_abs(gsl::at(x, k))));
+    }
+  }
   // The production projectors are M-self-adjoint, idempotent and nested.
   CHECK(inner(mass, projected, y) ==
         inner_approx(inner(mass, x, filtered(general, y, 1.0))));
@@ -1629,10 +1489,6 @@ void test_shell_velocity_filter(const ShellGeometry& shell,
   for (const double gain : {0.0, 0.1, 1.0}) {
     const FilterFields expected = filtered(general, x, gain);
     const FilterFields result = filtered(separable, x, gain);
-    FilterFields through_operators = x;
-    operators.apply_shell_filter_separable(
-        pointers(make_not_null(&through_operators)), gain);
-    CHECK(through_operators == result);
     separable_difference =
         std::max(separable_difference,
                  max_abs(difference(result, expected)) / max_abs(expected));
@@ -1676,17 +1532,18 @@ void test_shell_filter_errors() {
       cube_operators.apply_shell_filter(pointers(make_not_null(&fields)), 0.5),
       Catch::Matchers::ContainsSubstring(
           "is defined only on spherical-harmonic shells"));
-  CHECK_THROWS_WITH(cube_operators.apply_shell_filter_separable(
-                        pointers(make_not_null(&fields)), 0.5),
-                    Catch::Matchers::ContainsSubstring(
-                        "is defined only on spherical-harmonic shells"));
-  CHECK_THROWS_WITH(cube_operators.apply_shell_filter_general(
-                        pointers(make_not_null(&fields)), 0.5),
-                    Catch::Matchers::ContainsSubstring(
-                        "is defined only on spherical-harmonic shells"));
   CHECK_THROWS_WITH(cube_operators.shell_mass_separability_residual(),
                     Catch::Matchers::ContainsSubstring(
                         "is defined only on spherical-harmonic shells"));
+  const gp::LocalOperators general_cube{
+      cube.mesh, cube.inverse_jacobian, cube.det_inverse_jacobian, 7,
+      gp::LocalOperators::ShellFilterPolicy::General};
+  CHECK(general_cube == cube_operators);
+  CHECK_THROWS_WITH(
+      gp::LocalOperators::concentric_shell(cube.mesh, cube.inverse_jacobian,
+                                           cube.det_inverse_jacobian, 2),
+      Catch::Matchers::ContainsSubstring(
+          "concentric_shell requires a spherical-harmonic shell"));
 }
 
 // Dense references of the tensor-product operators for the production mass,
@@ -1905,6 +1762,79 @@ void test_tensor_product_reference(const Geometry& geometry,
 }
 }  // namespace
 
+// The separable operators of a round shell (static, so its geometry is
+// separable) built by concentric_shell, without the dense fit: they give the
+// fit of the independent dense oracle and of the dense operators (several
+// fields with nontrivial kernel content), the exact recovery, the
+// completion and the structured trial operators, the same mass and filters
+// as the dense operators, and serialize; the general filter is not built.
+void test_separable_shell(const ShellGeometry& shell,
+                          const gp::LocalOperators& dense,
+                          const gp::LocalOperators& separable,
+                          const ShellOracle& oracle,
+                          const gsl::not_null<std::mt19937*> gen) {
+  const Geometry& geometry = shell.geometry;
+  const size_t n = geometry.mesh.number_of_grid_points();
+  CHECK(separable.separable_shell_fit());
+  CHECK_FALSE(dense.separable_shell_fit());
+  CHECK(separable.is_spherical_shell());
+  CHECK(separable.mass() == dense.mass());
+  CHECK(separable.volume() == dense.volume());
+  CHECK(separable.shell_mass_separability_residual() ==
+        dense.shell_mass_separability_residual());
+  test_shell_structured_operators(shell, separable, oracle, gen);
+  test_shell_oracle(shell, separable, oracle, gen);
+  test_shell_exact_recovery(shell, separable, oracle, gen);
+  test_shell_completion(shell, separable, gen);
+  {
+    constexpr size_t fields = gp::number_of_potentials;
+    std::array<TargetArray, fields> targets{};
+    std::array<DataVector, fields> provisional{};
+    std::array<std::array<const DataVector*, fields>, 3> target_pointers{};
+    std::array<const DataVector*, fields> provisional_pointers{};
+    for (size_t field = 0; field < fields; ++field) {
+      gsl::at(targets, field) = random_targets(gen, n);
+      auto& rate = gsl::at(provisional, field);
+      rate = random_field(gen, n);
+      // Give every field a prescribed nonzero constant-kernel component.
+      rate += 1.0 - sum(separable.mass() * rate) / separable.volume();
+      gsl::at(provisional_pointers, field) = &gsl::at(provisional, field);
+      for (size_t i = 0; i < 3; ++i) {
+        gsl::at(gsl::at(target_pointers, i), field) =
+            &gsl::at(gsl::at(targets, field), i);
+      }
+    }
+    std::array<DataVector, fields> expected{};
+    std::array<DataVector, fields> actual{};
+    dense.fit_from_provisional(make_not_null(&expected), target_pointers,
+                               provisional_pointers);
+    separable.fit_from_provisional(make_not_null(&actual), target_pointers,
+                                   provisional_pointers);
+    for (size_t field = 0; field < fields; ++field) {
+      CAPTURE(field);
+      CHECK(max_abs(
+                DataVector{gsl::at(actual, field) - gsl::at(expected, field)}) <
+            1.0e-12 * max_abs(gsl::at(expected, field)));
+      CHECK(sum(separable.mass() * gsl::at(actual, field)) /
+                separable.volume() ==
+            approx(1.0));
+    }
+  }
+  {
+    FilterFields fields{};
+    for (auto& field : fields) {
+      field = random_field(gen, n);
+    }
+    FilterFields dense_fields = fields;
+    separable.apply_shell_filter(pointers(make_not_null(&fields)), 0.3);
+    dense.apply_shell_filter(pointers(make_not_null(&dense_fields)), 0.3);
+    CHECK(fields == dense_fields);
+  }
+  test_serialization(separable);
+  CHECK(separable != dense);
+}
+
+// [[TimeOut, 20]]
 SPECTRE_TEST_CASE(
     "Unit.Evolution.Systems.Ccz4.GradientProjection.LocalOperators",
     "[Unit][Evolution]") {
@@ -1963,6 +1893,18 @@ SPECTRE_TEST_CASE(
     test_shell_oracle(shell, operators, oracle, make_not_null(&gen));
     test_shell_exact_recovery(shell, operators, oracle, make_not_null(&gen));
     test_shell_completion(shell, operators, make_not_null(&gen));
+    // The separable construction of the round shells.
+    if (not deformed) {
+      test_separable_shell(
+          shell, operators,
+          gp::LocalOperators::concentric_shell(
+              shell.geometry.mesh, shell.geometry.inverse_jacobian,
+              shell.geometry.det_inverse_jacobian, 2),
+          oracle, make_not_null(&gen));
+    }
+  }
+  for (const size_t l_max : {2_st, 3_st, 4_st, 5_st, 6_st, 7_st, 12_st}) {
+    test_shell_angular_eigensystem(l_max);
   }
   test_shell_mesh_validation(
       make_shell_geometry(3, 3, domain::CoordinateMaps::Distribution::Linear));

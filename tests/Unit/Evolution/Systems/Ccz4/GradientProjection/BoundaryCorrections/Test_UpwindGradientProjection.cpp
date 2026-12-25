@@ -26,8 +26,10 @@
 #include "Evolution/Systems/Ccz4/FiniteDifference/System.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/BoundaryCorrections/UpwindGradientProjection.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/Chart.hpp"
+#include "Evolution/Systems/Ccz4/GradientProjection/FamilyDissipationReference.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/NormalOperator.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/PointwiseFields.hpp"
+#include "Evolution/Systems/Ccz4/GradientProjection/ShellTestHelpers.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/Tags.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/TestHelpers.hpp"
 #include "Framework/Pypp.hpp"
@@ -72,6 +74,8 @@ struct Side {
   gp::Tags::PackagedGradients::type q;
   gp::Tags::PackagedPotentials::type u;
   tnsr::i<DataVector, 3> normal;
+  // Empty means a static mesh (zero).
+  Scalar<DataVector> normal_dot_mesh_velocity{};
 };
 
 // The face values of one side: physical fields and stored gradients.
@@ -79,6 +83,7 @@ struct RawSide {
   helpers::ChartData chart;
   gp::Tags::PotentialGradients::type q;
   tnsr::i<DataVector, 3> normal;
+  std::optional<Scalar<DataVector>> normal_dot_mesh_velocity{};
 };
 
 struct Output {
@@ -93,16 +98,24 @@ Side package(const Correction& correction, const RawSide& raw,
   Side packaged{gp::Tags::PackagedVelocities::type{n},
                 gp::Tags::PackagedGradients::type{n},
                 gp::Tags::PackagedPotentials::type{n},
-                tnsr::i<DataVector, 3>{n}};
+                tnsr::i<DataVector, 3>{n}, Scalar<DataVector>{n}};
   const auto& chart = raw.chart;
   *largest_speed = correction.dg_package_data(
       make_not_null(&packaged.w), make_not_null(&packaged.q),
       make_not_null(&packaged.u), make_not_null(&packaged.normal),
-      chart.conformal_metric, chart.conformal_factor, chart.a_tilde,
-      chart.trace_extrinsic_curvature, chart.theta, chart.gamma_hat,
-      chart.lapse, chart.shift, chart.b, raw.q, raw.normal, std::nullopt,
-      std::nullopt, Direction<3>::upper_xi());
+      make_not_null(&packaged.normal_dot_mesh_velocity), chart.conformal_metric,
+      chart.conformal_factor, chart.a_tilde, chart.trace_extrinsic_curvature,
+      chart.theta, chart.gamma_hat, chart.lapse, chart.shift, chart.b, raw.q,
+      raw.normal, std::nullopt, raw.normal_dot_mesh_velocity,
+      Direction<3>::upper_xi());
   return packaged;
+}
+
+Scalar<DataVector> normal_dot_mesh_velocity_or_zero(const Side& side,
+                                                    const size_t n) {
+  return get(side.normal_dot_mesh_velocity).size() == 0
+             ? Scalar<DataVector>{n, 0.0}
+             : side.normal_dot_mesh_velocity;
 }
 
 template <bool External>
@@ -116,8 +129,9 @@ Output boundary_terms(
   correction.dg_boundary_terms<External>(
       make_not_null(&result.w), make_not_null(&result.q),
       make_not_null(&result.u), interior.w, interior.q, interior.u,
-      interior.normal, exterior.w, exterior.q, exterior.u, exterior.normal,
-      formulation);
+      interior.normal, normal_dot_mesh_velocity_or_zero(interior, n),
+      exterior.w, exterior.q, exterior.u, exterior.normal,
+      normal_dot_mesh_velocity_or_zero(exterior, n), formulation);
   return result;
 }
 
@@ -197,10 +211,15 @@ std::array<double, n43> target_at(const WType& w, const QType& q,
 // state u_average (by default the arithmetic mean u_* = (u^- + u^+)/2), for
 // the configured Gamma-driver parameter Ccz4::fd::System::f, with sigma =
 // scalar_penalty.
+//
+// With a nonzero `normal_mesh_velocity` v_n the symbol is that of the
+// grid-time rates, A_n + v_n I, with the absolute value |A_n + v_n I| from the
+// same certified route.
 std::array<double, n43> expected_correction(
     const Side& interior, const Side& exterior, const size_t s,
     const double factor, const double scalar_penalty,
-    const std::optional<DataVector>& coefficient_state = std::nullopt) {
+    const std::optional<DataVector>& coefficient_state = std::nullopt,
+    const double normal_mesh_velocity = 0.0) {
   DataVector u_average{gp::number_of_potentials};
   for (size_t a = 0; a < gp::number_of_potentials; ++a) {
     u_average[a] = 0.5 * (interior.u.get(a)[s] + exterior.u.get(a)[s]);
@@ -211,11 +230,19 @@ std::array<double, n43> expected_correction(
   const DataVector normal{get<0>(interior.normal)[s],
                           get<1>(interior.normal)[s],
                           get<2>(interior.normal)[s]};
-  const DataVector a = pypp::call<DataVector>(
-      module, "normal_matrix", u_average, normal, ::Ccz4::fd::System::f);
+  DataVector a = pypp::call<DataVector>(module, "normal_matrix", u_average,
+                                        normal, ::Ccz4::fd::System::f);
+  for (size_t row = 0; row < n43; ++row) {
+    a[row * n43 + row] += normal_mesh_velocity;
+  }
   const DataVector abs_a =
-      pypp::call<DataVector>(module, "absolute_normal_matrix_schur_certified",
-                             u_average, normal, ::Ccz4::fd::System::f);
+      normal_mesh_velocity == 0.0
+          ? pypp::call<DataVector>(module,
+                                   "absolute_normal_matrix_schur_certified",
+                                   u_average, normal, ::Ccz4::fd::System::f)
+          : pypp::call<DataVector>(
+                module, "absolute_shifted_normal_matrix_schur_certified",
+                u_average, normal, ::Ccz4::fd::System::f, normal_mesh_velocity);
   const auto y_int = target_at(interior.w, interior.q, s);
   const auto y_ext = target_at(exterior.w, exterior.q, s);
   std::array<double, n43> result{};
@@ -259,8 +286,7 @@ void test_against_reference(const gsl::not_null<std::mt19937*> gen) {
       CAPTURE(sigma);
       // Equal penalties on all three characteristic groups reproduce the
       // previous componentwise scalar penalty.
-      const Correction correction{external_correction, sigma, sigma, sigma,
-                                  std::nullopt};
+      const Correction correction{external_correction, sigma, sigma, sigma};
       double largest_speed = 0.0;
       const Side interior =
           package(correction, interior_raw, make_not_null(&largest_speed));
@@ -419,8 +445,7 @@ void test_upwind_sign(const double sigma) {
   const gp::LogMetricChart chart{gp::Matrix3{}};
   const gp::NormalCharacteristics characteristics{chart, u, normal,
                                                   ::Ccz4::fd::System::f};
-  const Correction correction{ExternalCorrection::Upwind, sigma, sigma, sigma,
-                              std::nullopt};
+  const Correction correction{ExternalCorrection::Upwind, sigma, sigma, sigma};
   for (size_t k = 0; k < gp::number_of_normal_components; ++k) {
     if (gp::NormalCharacteristics::is_kernel_field(k)) {
       continue;
@@ -481,8 +506,7 @@ void test_permutation(const gsl::not_null<std::mt19937*> gen) {
   const Side interior = random_side(gen, n, normals, 1.0);
   const Side exterior = random_side(gen, n, normals, -1.0);
   // The accepted candidate penalties, exercising the grouped-penalty path.
-  const Correction correction{ExternalCorrection::Upwind, 1.0, 1.0, 0.0,
-                              std::nullopt};
+  const Correction correction{ExternalCorrection::Upwind, 1.0, 1.0, 0.0};
   const Output output = boundary_terms<false>(correction, interior, exterior);
   const std::array<size_t, 4> permutation{{2, 0, 3, 1}};
   const auto permute = [&permutation](auto tensor) {
@@ -530,8 +554,7 @@ void test_unequal_conformal_factors(const gsl::not_null<std::mt19937*> gen) {
   }
   get<gp::PotentialIndex::conformal_factor>(interior.u) = DataVector{0.5, 0.3};
   get<gp::PotentialIndex::conformal_factor>(exterior.u) = DataVector{1.5, 1.2};
-  const Correction correction{ExternalCorrection::Upwind, 1.0, 1.0, 1.0,
-                              std::nullopt};
+  const Correction correction{ExternalCorrection::Upwind, 1.0, 1.0, 1.0};
   const Output output = boundary_terms<false>(correction, interior, exterior);
   for (size_t s = 0; s < 2; ++s) {
     const auto expected = expected_correction(interior, exterior, s, 1.0, 1.0);
@@ -575,8 +598,7 @@ void test_package_errors(const gsl::not_null<std::mt19937*> gen) {
   std::vector<gp::VelocityVector> w{};
   const RawSide raw = random_raw_side(gen, 3, normals, 1.0, make_not_null(&u),
                                       make_not_null(&w));
-  const Correction correction{ExternalCorrection::Upwind, 1.0, 1.0, 1.0,
-                              std::nullopt};
+  const Correction correction{ExternalCorrection::Upwind, 1.0, 1.0, 1.0};
   double largest_speed = 0.0;
   RawSide off_constraint = raw;
   for (auto& component : off_constraint.chart.conformal_metric) {
@@ -616,10 +638,8 @@ void test_group_penalties(const gsl::not_null<std::mt19937*> gen) {
   }
   const Side interior = random_side(gen, n, normals, 1.0);
   Side exterior = random_side(gen, n, normals, -1.0);
-  const Correction candidate{ExternalCorrection::Upwind, 1.0, 1.0, 0.0,
-                             std::nullopt};
-  const Correction uniform{ExternalCorrection::Upwind, 1.0, 1.0, 1.0,
-                           std::nullopt};
+  const Correction candidate{ExternalCorrection::Upwind, 1.0, 1.0, 0.0};
+  const Correction uniform{ExternalCorrection::Upwind, 1.0, 1.0, 1.0};
   CHECK(candidate.propagating_scalar_penalty() == 1.0);
   CHECK(candidate.stationary_gradient_scalar_penalty() == 1.0);
   CHECK(candidate.gamma_hat_minus_b_scalar_penalty() == 0.0);
@@ -707,13 +727,6 @@ void test_group_penalties(const gsl::not_null<std::mt19937*> gen) {
 }
 
 using Targets = gp::Tags::RhsTargets::type;
-
-Mesh<2> shell_face_mesh(const size_t l_max) {
-  return {{{l_max + 1, 2 * l_max + 1}},
-          {{Spectral::Basis::SphericalHarmonic,
-            Spectral::Basis::SphericalHarmonic}},
-          {{Spectral::Quadrature::Gauss, Spectral::Quadrature::Equiangular}}};
-}
 
 // The tensor kinds of the filtered blocks: scalar, vector, symmetric rank two
 // in the trace-free coordinates, general rank two and rank three symmetric in
@@ -908,15 +921,6 @@ ReferenceFilters reference_filters(const size_t l_max,
   return result;
 }
 
-Targets random_targets(const gsl::not_null<std::mt19937*> gen, const size_t n) {
-  std::normal_distribution<double> normal(0.0, 1.0);
-  Targets result{n};
-  for (size_t i = 0; i < result.size(); ++i) {
-    result.data()[i] = normal(*gen);
-  }
-  return result;
-}
-
 // Targets whose components are all band limited (degree at most L).
 Targets band_limited_targets(const gsl::not_null<std::mt19937*> gen,
                              const size_t l_max) {
@@ -946,198 +950,711 @@ DataVector matrix_times(const Matrix& matrix, const DataVector& vector) {
   return result;
 }
 
-double weighted_inner_product(const DataVector& lhs, const DataVector& rhs,
-                              const std::vector<double>& weights) {
-  double result = 0.0;
-  for (size_t i = 0; i < lhs.size(); ++i) {
-    result += weights[i % weights.size()] * lhs[i] * rhs[i];
+// Moving faces: the correction of the grid-time symbol A_n + v_n I with the
+// signed local normal mesh velocity v_n (both signs, zero, and speeds that
+// move characteristic speeds across zero), on internal and external faces,
+// against the independently assembled matrix and its certified absolute
+// value. With grouped penalties the penalty part is that of a static face, so
+// the difference to the static correction is -1/2 (v_n + D (|A_n + v_n I| -
+// |A_n|)) [Y]. The potential receives -(max(v_n, 0) + 1/2) [u] on internal
+// and -(v_n + c |v_n|) [u] / 2 on external faces. Equal states give no
+// correction.
+void test_relative_upwinding(const gsl::not_null<std::mt19937*> gen) {
+  const size_t n = 6;
+  std::vector<std::array<double, 3>> normals{};
+  for (size_t s = 0; s < n; ++s) {
+    normals.push_back(s == 0 ? std::array<double, 3>{{0.0, 1.0, 0.0}}
+                             : helpers::random_unit_vector(gen));
   }
-  return result;
-}
-
-Targets filtered(const Correction& correction, Targets targets,
-                 const Mesh<2>& face_mesh, const bool nonconforming = true) {
-  correction.dg_filter_boundary_correction(make_not_null(&targets), face_mesh,
-                                           nonconforming);
-  return targets;
-}
-
-// The hook on random spherical-harmonic faces against independently built
-// dense native filters of the five tensor kinds, with the trace-free,
-// idempotency and self-adjointness checks of each block.
-void test_shell_boundary_filter(const gsl::not_null<std::mt19937*> gen) {
-  for (const auto& [l_max, modes_to_kill] :
-       std::array<std::pair<size_t, size_t>, 5>{
-           {{2, 0}, {2, 2}, {4, 0}, {4, 4}, {5, 3}}}) {
-    CAPTURE(l_max);
-    CAPTURE(modes_to_kill);
-    const Mesh<2> face_mesh = shell_face_mesh(l_max);
-    const auto& ylm = ylm::get_spherepack_cache(l_max);
-    const std::vector<double>& weights = ylm.integration_weights();
-    const size_t n = face_mesh.number_of_grid_points();
-    REQUIRE(n == ylm.physical_size());
-    const Correction correction{ExternalCorrection::Upwind, 1.0, 1.0, 0.0,
-                                modes_to_kill};
-    const ReferenceFilters reference = reference_filters(l_max, modes_to_kill);
-    Targets input = random_targets(gen, n);
-    const Targets output = filtered(correction, input, face_mesh);
-    Targets second_input = random_targets(gen, n);
-    const Targets second_output = filtered(correction, second_input, face_mesh);
-    Targets twice = filtered(correction, output, face_mesh);
-    Targets output_copy = output;
-    Targets second_output_copy = second_output;
-
-    // The provisional potential-rate correction is never filtered.
-    CHECK(get<gp::Tags::PotentialRateTarget>(output) ==
-          get<gp::Tags::PotentialRateTarget>(input));
-
-    const auto input_blocks = filtered_blocks(make_not_null(&input));
-    const auto output_blocks = filtered_blocks(make_not_null(&output_copy));
-    const auto second_input_blocks =
-        filtered_blocks(make_not_null(&second_input));
-    const auto second_output_blocks =
-        filtered_blocks(make_not_null(&second_output_copy));
-    const auto twice_blocks = filtered_blocks(make_not_null(&twice));
-    size_t filtered_components = 0;
-    for (size_t b = 0; b < input_blocks.size(); ++b) {
-      const Kind kind = input_blocks[b].first;
-      CAPTURE(b);
-      const auto k = static_cast<size_t>(kind);
-      filtered_components += input_blocks[b].second.size();
-      const DataVector x = packed(input_blocks[b].second);
-      const DataVector y = packed(output_blocks[b].second);
-      const Matrix& packed_matrix = gsl::at(reference.packed, k);
-      const DataVector expected = matrix_times(packed_matrix, x);
-      // Relative to the input: the filtered data can be much smaller.
-      const auto custom = Approx::custom().epsilon(1.0e-12).scale(
-          std::max(max(abs(x)), max(abs(expected))));
-      CHECK_ITERABLE_CUSTOM_APPROX(y, expected, custom);
-      // Idempotent.
-      CHECK_ITERABLE_CUSTOM_APPROX(packed(twice_blocks[b].second), y, custom);
-      // Self-adjoint in the angular weights: an orthogonal projector.
-      const DataVector x2 = packed(second_input_blocks[b].second);
-      const DataVector y2 = packed(second_output_blocks[b].second);
-      CHECK(weighted_inner_product(y, x2, weights) ==
-            Approx::custom().epsilon(1.0e-12).scale(
-                std::sqrt(weighted_inner_product(x, x, weights) *
-                          weighted_inner_product(x2, x2, weights)))(
-                weighted_inner_product(x, y2, weights)));
-      // The filter changes the random data.
-      CHECK(max(abs(y - x)) > 1.0e-3);
-      if (kind == Kind::Symmetric or kind == Kind::RankThree) {
-        // The native filter of the decoded symmetric trace-free tensors
-        // stays trace free and agrees with the packed-slot path.
-        const auto& [decode, encode] = gsl::at(reference.packings, k);
-        const Matrix& storage = gsl::at(reference.storage, k);
-        DataVector decoded(decode.rows() * n, 0.0);
-        for (size_t s = 0; s < decode.rows(); ++s) {
-          for (size_t a = 0; a < decode.columns(); ++a) {
-            for (size_t j = 0; j < n; ++j) {
-              decoded[j + n * s] += decode(s, a) * x[j + n * a];
-            }
-          }
+  std::vector<gp::PotentialVector> unused_u{};
+  std::vector<gp::VelocityVector> unused_w{};
+  RawSide interior_raw = random_raw_side(
+      gen, n, normals, 1.0, make_not_null(&unused_u), make_not_null(&unused_w));
+  RawSide exterior_raw =
+      random_raw_side(gen, n, normals, -1.0, make_not_null(&unused_u),
+                      make_not_null(&unused_w));
+  const RawSide static_interior_raw = interior_raw;
+  const RawSide static_exterior_raw = exterior_raw;
+  // The neighbor packages the same velocity with its reversed normal.
+  const DataVector v_n{{0.0, 0.35, -0.6, 1.9, -2.3, 0.05}};
+  interior_raw.normal_dot_mesh_velocity = Scalar<DataVector>{v_n};
+  exterior_raw.normal_dot_mesh_velocity = Scalar<DataVector>{-v_n};
+  const auto check_rows = [](const std::array<double, n43>& actual,
+                             const std::array<double, n43>& expected) {
+    double scale = 1.0;
+    for (const double x : expected) {
+      scale = std::max(scale, std::abs(x));
+    }
+    for (size_t row = 0; row < n43; ++row) {
+      CHECK(gsl::at(actual, row) ==
+            approx(gsl::at(expected, row)).scale(scale).epsilon(1.0e-11));
+    }
+  };
+  for (const auto external_correction :
+       {ExternalCorrection::Central, ExternalCorrection::Upwind,
+        ExternalCorrection::DoubledDissipation}) {
+    const double factor =
+        gp::BoundaryCorrections::external_upwind_factor(external_correction);
+    CAPTURE(factor);
+    // Uniform penalties against the full reference.
+    for (const double sigma : {0.0, 1.0, 2.5}) {
+      CAPTURE(sigma);
+      const Correction correction{external_correction, sigma, sigma, sigma};
+      double largest_speed = 0.0;
+      const Side interior =
+          package(correction, interior_raw, make_not_null(&largest_speed));
+      const Side exterior =
+          package(correction, exterior_raw, make_not_null(&largest_speed));
+      CHECK(get(interior.normal_dot_mesh_velocity) == v_n);
+      CHECK(get(exterior.normal_dot_mesh_velocity) == -v_n);
+      const Output internal =
+          boundary_terms<false>(correction, interior, exterior);
+      const Output external =
+          boundary_terms<true>(correction, interior, exterior);
+      for (size_t s = 0; s < n; ++s) {
+        CAPTURE(v_n[s]);
+        check_rows(target_at(internal.w, internal.q, s),
+                   expected_correction(interior, exterior, s, 1.0, sigma,
+                                       std::nullopt, v_n[s]));
+        check_rows(target_at(external.w, external.q, s),
+                   expected_correction(interior, exterior, s, factor, 0.0,
+                                       std::nullopt, v_n[s]));
+        for (size_t a = 0; a < gp::number_of_potentials; ++a) {
+          const double jump = exterior.u.get(a)[s] - interior.u.get(a)[s];
+          CHECK(internal.u.get(a)[s] ==
+                approx(-(std::max(v_n[s], 0.0) + 0.5) * jump));
+          CHECK(external.u.get(a)[s] ==
+                approx(-0.5 * (v_n[s] + factor * std::abs(v_n[s])) * jump));
         }
-        const DataVector native = matrix_times(storage, decoded);
-        DataVector redecoded(decode.rows() * n, 0.0);
-        for (size_t s = 0; s < decode.rows(); ++s) {
-          for (size_t a = 0; a < decode.columns(); ++a) {
-            for (size_t j = 0; j < n; ++j) {
-              redecoded[j + n * s] += decode(s, a) * y[j + n * a];
-            }
+      }
+      // Only the local velocity is used.
+      Side other_velocity = exterior;
+      get(other_velocity.normal_dot_mesh_velocity) = 3.0;
+      const Output ignored =
+          boundary_terms<false>(correction, interior, other_velocity);
+      CHECK(ignored.w == internal.w);
+      CHECK(ignored.q == internal.q);
+      CHECK(ignored.u == internal.u);
+      // Equal traces give no correction for any velocity.
+      Side same = interior;
+      for (auto& component : same.normal) {
+        component *= -1.0;
+      }
+      const Output equal = boundary_terms<false>(correction, interior, same);
+      for (const auto& component : equal.w) {
+        CHECK(max(abs(component)) == 0.0);
+      }
+      for (const auto& component : equal.q) {
+        CHECK(max(abs(component)) == 0.0);
+      }
+      for (const auto& component : equal.u) {
+        CHECK(max(abs(component)) == 0.0);
+      }
+    }
+    // Grouped penalties, including the production (0, 1, 0).
+    for (const auto& [sigma_p, sigma_t, sigma_g] :
+         std::array<std::array<double, 3>, 2>{
+             {{{0.0, 1.0, 0.0}}, {{1.5, 0.3, 2.0}}}}) {
+      CAPTURE(sigma_p);
+      CAPTURE(sigma_t);
+      CAPTURE(sigma_g);
+      const Correction correction{external_correction, sigma_p, sigma_t,
+                                  sigma_g};
+      double largest_speed = 0.0;
+      const Side interior =
+          package(correction, interior_raw, make_not_null(&largest_speed));
+      const Side exterior =
+          package(correction, exterior_raw, make_not_null(&largest_speed));
+      const Side static_interior = package(correction, static_interior_raw,
+                                           make_not_null(&largest_speed));
+      const Side static_exterior = package(correction, static_exterior_raw,
+                                           make_not_null(&largest_speed));
+      for (const bool external : {false, true}) {
+        CAPTURE(external);
+        const Output moving =
+            external ? boundary_terms<true>(correction, interior, exterior)
+                     : boundary_terms<false>(correction, interior, exterior);
+        const Output fixed =
+            external ? boundary_terms<true>(correction, static_interior,
+                                            static_exterior)
+                     : boundary_terms<false>(correction, static_interior,
+                                             static_exterior);
+        const double upwind = external ? factor : 1.0;
+        for (size_t s = 0; s < n; ++s) {
+          CAPTURE(v_n[s]);
+          const auto moving_actual = target_at(moving.w, moving.q, s);
+          const auto fixed_actual = target_at(fixed.w, fixed.q, s);
+          // -1/2 (A + v + D |A + v|) - (-1/2 (A + D |A|)) from the reference
+          // with zero penalty.
+          const auto moving_reference = expected_correction(
+              interior, exterior, s, upwind, 0.0, std::nullopt, v_n[s]);
+          const auto fixed_reference =
+              expected_correction(interior, exterior, s, upwind, 0.0);
+          std::array<double, n43> difference{};
+          std::array<double, n43> expected_difference{};
+          for (size_t row = 0; row < n43; ++row) {
+            gsl::at(difference, row) =
+                gsl::at(moving_actual, row) - gsl::at(fixed_actual, row);
+            gsl::at(expected_difference, row) =
+                gsl::at(moving_reference, row) - gsl::at(fixed_reference, row);
           }
-        }
-        CHECK_ITERABLE_CUSTOM_APPROX(redecoded, native, custom);
-        const size_t pairs = kind == Kind::Symmetric ? 1 : 3;
-        for (size_t i = 0; i < pairs; ++i) {
-          DataVector trace{n, 0.0};
-          for (size_t d = 0; d < 3; ++d) {
-            const size_t s =
-                kind == Kind::Symmetric
-                    ? tnsr::ii<DataVector, 3>::structure::get_storage_index(d,
-                                                                            d)
-                    : tnsr::ijj<DataVector, 3>::structure::get_storage_index(
-                          i, d, d);
-            for (size_t j = 0; j < n; ++j) {
-              trace[j] += native[j + n * s];
-            }
-          }
-          CHECK(max(abs(trace)) < 1.0e-12 * max(abs(decoded)));
+          check_rows(difference, expected_difference);
         }
       }
     }
-    CHECK(filtered_components == 43);
+  }
+  // A zero velocity reproduces the static correction bitwise.
+  {
+    RawSide zero_interior_raw = static_interior_raw;
+    RawSide zero_exterior_raw = static_exterior_raw;
+    zero_interior_raw.normal_dot_mesh_velocity = Scalar<DataVector>{n, 0.0};
+    zero_exterior_raw.normal_dot_mesh_velocity = Scalar<DataVector>{n, 0.0};
+    const Correction correction{ExternalCorrection::Upwind, 0.0, 1.0, 0.0};
+    double largest_speed = 0.0;
+    const Output zero = boundary_terms<false>(
+        correction,
+        package(correction, zero_interior_raw, make_not_null(&largest_speed)),
+        package(correction, zero_exterior_raw, make_not_null(&largest_speed)));
+    const Output fixed = boundary_terms<false>(
+        correction,
+        package(correction, static_interior_raw, make_not_null(&largest_speed)),
+        package(correction, static_exterior_raw,
+                make_not_null(&largest_speed)));
+    CHECK(zero.w == fixed.w);
+    CHECK(zero.q == fixed.q);
+    CHECK(zero.u == fixed.u);
+  }
+}
 
-    // The native zero-band filter is not a bypass: on band-limited data the
-    // scalars are unchanged while the tensor content of total degree above L
-    // is removed from every other block.
-    if (modes_to_kill == 0) {
-      Targets limited = band_limited_targets(gen, l_max);
-      Targets limited_output = filtered(correction, limited, face_mesh);
-      const auto limited_blocks = filtered_blocks(make_not_null(&limited));
-      const auto limited_output_blocks =
-          filtered_blocks(make_not_null(&limited_output));
-      for (size_t b = 0; b < limited_blocks.size(); ++b) {
-        CAPTURE(b);
-        const DataVector x = packed(limited_blocks[b].second);
-        const DataVector y = packed(limited_output_blocks[b].second);
-        if (limited_blocks[b].first == Kind::Scalar) {
-          CHECK_ITERABLE_CUSTOM_APPROX(
-              y, x, Approx::custom().epsilon(1.0e-12).scale(max(abs(x))));
-        } else {
-          CHECK(max(abs(y - x)) > 1.0e-2 * max(abs(x)));
-        }
+// External and internal faces with nonzero mesh speed at states where a
+// Theta (light) or 1+log speed coincides with a longitudinal shift speed at
+// the configured Gamma-driver parameter f = Ccz4::fd::System::f, with zero
+// physical shift and a non-unit conformal factor, exactly and nearby, both
+// sides at the same potentials (so the coefficient state is the collision
+// state). The external Central, Upwind and DoubledDissipation corrections
+// and the uniform-penalty internal correction equal the reference built
+// from the ordered Schur |A_n + v_n I| (collision-safe within each relative
+// sign), also at v_n = 0. The production internal penalties are finite at
+// the exact collision and continuous into the nearby state.
+void test_moving_collisions(const gsl::not_null<std::mt19937*> gen) {
+  const double f = ::Ccz4::fd::System::f;
+  const double phi = 0.8;
+  const double collision_speed = std::sqrt(4.0 * f / 3.0);
+  const std::array<double, 2> collision_lapses{
+      {collision_speed / phi, 0.5 * square(collision_speed / phi)}};
+  struct Point {
+    double lapse;
+    double v_n;
+  };
+  std::vector<Point> points{};
+  for (const double lapse : collision_lapses) {
+    for (const double relative_offset : {0.0, 1.0e-8, -1.0e-6}) {
+      for (const double v_n : {0.3, -0.25, 0.0}) {
+        points.push_back({lapse * (1.0 + relative_offset), v_n});
+      }
+    }
+  }
+  const size_t n = points.size();
+  std::vector<std::array<double, 3>> normals{};
+  for (size_t s = 0; s < n; ++s) {
+    normals.push_back(s % 2 == 0 ? std::array<double, 3>{{1.0, 0.0, 0.0}}
+                                 : helpers::random_unit_vector(gen));
+  }
+  const auto make_raw_side = [&](const double sign) {
+    RawSide side{helpers::ChartData{n}, gp::Tags::PotentialGradients::type{n},
+                 tnsr::i<DataVector, 3>{n}};
+    DataVector v_n{n};
+    for (size_t s = 0; s < n; ++s) {
+      auto state = helpers::random_state(gen, 0.0, 0.0, 0.3);
+      state.u = gp::PotentialVector{};
+      state.u[gp::PotentialIndex::conformal_factor] = phi;
+      state.u[gp::PotentialIndex::lapse] = points[s].lapse;
+      side.chart.set(s, state.u, state.w);
+      gp::set_gradients_at(make_not_null(&side.q), s, state.q);
+      for (size_t i = 0; i < 3; ++i) {
+        side.normal.get(i)[s] = sign * gsl::at(normals[s], i);
+      }
+      v_n[s] = sign * points[s].v_n;
+    }
+    side.normal_dot_mesh_velocity = Scalar<DataVector>{v_n};
+    return side;
+  };
+  const RawSide interior_raw = make_raw_side(1.0);
+  const RawSide exterior_raw = make_raw_side(-1.0);
+  const auto check_rows = [](const std::array<double, n43>& actual,
+                             const std::array<double, n43>& expected) {
+    double scale = 1.0;
+    for (const double x : expected) {
+      scale = std::max(scale, std::abs(x));
+    }
+    for (size_t row = 0; row < n43; ++row) {
+      CHECK(std::isfinite(gsl::at(actual, row)));
+      CHECK(gsl::at(actual, row) ==
+            approx(gsl::at(expected, row)).scale(scale).epsilon(1.0e-11));
+    }
+  };
+  for (const auto external_correction :
+       {ExternalCorrection::Central, ExternalCorrection::Upwind,
+        ExternalCorrection::DoubledDissipation}) {
+    const double factor =
+        gp::BoundaryCorrections::external_upwind_factor(external_correction);
+    CAPTURE(factor);
+    const Correction correction{external_correction, 0.7, 0.7, 0.7};
+    double largest_speed = 0.0;
+    const Side interior =
+        package(correction, interior_raw, make_not_null(&largest_speed));
+    const Side exterior =
+        package(correction, exterior_raw, make_not_null(&largest_speed));
+    const Output external =
+        boundary_terms<true>(correction, interior, exterior);
+    const Output internal =
+        boundary_terms<false>(correction, interior, exterior);
+    for (size_t s = 0; s < n; ++s) {
+      CAPTURE(points[s].lapse);
+      CAPTURE(points[s].v_n);
+      check_rows(target_at(external.w, external.q, s),
+                 expected_correction(interior, exterior, s, factor, 0.0,
+                                     std::nullopt, points[s].v_n));
+      check_rows(target_at(internal.w, internal.q, s),
+                 expected_correction(interior, exterior, s, 1.0, 0.7,
+                                     std::nullopt, points[s].v_n));
+    }
+  }
+  // The production internal penalties at the exact collisions and nearby.
+  {
+    const Correction correction{ExternalCorrection::Upwind, 0.0, 1.0, 0.0};
+    double largest_speed = 0.0;
+    const Output exact = boundary_terms<false>(
+        correction,
+        package(correction, interior_raw, make_not_null(&largest_speed)),
+        package(correction, exterior_raw, make_not_null(&largest_speed)));
+    RawSide nearby_interior_raw = interior_raw;
+    RawSide nearby_exterior_raw = exterior_raw;
+    for (auto* raw : {&nearby_interior_raw, &nearby_exterior_raw}) {
+      get(raw->chart.lapse) *= 1.0 + 1.0e-9;
+    }
+    const Output nearby = boundary_terms<false>(
+        correction,
+        package(correction, nearby_interior_raw, make_not_null(&largest_speed)),
+        package(correction, nearby_exterior_raw,
+                make_not_null(&largest_speed)));
+    for (size_t s = 0; s < n; ++s) {
+      CAPTURE(points[s].lapse);
+      CAPTURE(points[s].v_n);
+      const auto exact_row = target_at(exact.w, exact.q, s);
+      const auto nearby_row = target_at(nearby.w, nearby.q, s);
+      double scale = 1.0;
+      for (const double x : exact_row) {
+        CHECK(std::isfinite(x));
+        scale = std::max(scale, std::abs(x));
+      }
+      for (size_t row = 0; row < n43; ++row) {
+        CHECK(std::abs(gsl::at(exact_row, row) - gsl::at(nearby_row, row)) <
+              1.0e-6 * scale);
       }
     }
   }
 }
 
-// The hook does nothing, bitwise, without a cutoff, on a conforming
-// connection or on a face that is not spherical-harmonic, and rejects a
-// cutoff above L and inconsistent face data.
-void test_shell_boundary_filter_activation(
+// Repeated and zero speeds through dg_boundary_terms, at f =
+// Ccz4::fd::System::f = 1 with a flat conformal metric and the normal x:
+// Minkowski (light, Theta and transverse shift speeds +-1, eight each),
+// lapse 1/2 with shift (1, 0, 0) (a zero 1+log speed coinciding with the
+// stationary modes, all eigenspaces complete) and lapse 2 (light, Theta and
+// 1+log speeds +-2, seven each), with normal mesh velocities of both signs,
+// zero and at relative-speed crossings. Both sides have the same potentials
+// and random velocity and gradient jumps. The external Central, Upwind and
+// DoubledDissipation corrections, the production internal penalties
+// (0, 1, 0) and uniform internal penalties are all finite and equal
+// -1/2 ((A_n + v_n I) [Y] + R [Y]) with R the family dissipation of the
+// Lagrange projectors of the independently assembled normal matrix on the
+// analytic distinct speeds; the potentials receive no correction.
+void test_complete_repeated_eigenspaces(
     const gsl::not_null<std::mt19937*> gen) {
-  const size_t l_max = 4;
-  const Mesh<2> face_mesh = shell_face_mesh(l_max);
-  const size_t n = face_mesh.number_of_grid_points();
-  const Targets input = random_targets(gen, n);
-  const Correction disabled{ExternalCorrection::Upwind, 1.0, 1.0, 0.0,
-                            std::nullopt};
-  const Correction enabled{ExternalCorrection::Upwind, 1.0, 1.0, 0.0,
-                           size_t{4}};
-  const Correction zero_bands{ExternalCorrection::Upwind, 1.0, 1.0, 0.0,
-                              size_t{0}};
-  CHECK(filtered(disabled, input, face_mesh) == input);
-  CHECK(filtered(enabled, input, face_mesh, false) == input);
-  CHECK(filtered(zero_bands, input, face_mesh, false) == input);
-  CHECK(filtered(enabled, input, face_mesh) != input);
-  CHECK(filtered(zero_bands, input, face_mesh) != input);
-  const Mesh<2> legendre_face{3, Spectral::Basis::Legendre,
-                              Spectral::Quadrature::GaussLobatto};
-  const Targets legendre_input = random_targets(gen, 9);
-  CHECK(filtered(enabled, legendre_input, legendre_face) == legendre_input);
-  // The cutoff is checked only where the filter acts.
-  const Correction too_many{ExternalCorrection::Upwind, 1.0, 1.0, 0.0,
-                            size_t{5}};
-  CHECK(filtered(too_many, input, face_mesh, false) == input);
-  CHECK(filtered(too_many, legendre_input, legendre_face) == legendre_input);
-  CHECK_THROWS_WITH(
-      filtered(too_many, input, face_mesh),
-      Catch::Matchers::ContainsSubstring(
-          "ShellBoundaryModesToKill = 5 of the shell boundary-correction "
-          "filter exceeds L = 4 of the face mesh"));
-  CHECK_THROWS_WITH(filtered(enabled, random_targets(gen, n + 1), face_mesh),
-                    Catch::Matchers::ContainsSubstring(
-                        "and " + std::to_string(n + 1) + " correction points"));
-  const Mesh<2> wrong_extents{
-      {{l_max + 1, 2 * l_max}},
-      {{Spectral::Basis::SphericalHarmonic,
-        Spectral::Basis::SphericalHarmonic}},
-      {{Spectral::Quadrature::Gauss, Spectral::Quadrature::Equiangular}}};
-  CHECK_THROWS_WITH(
-      filtered(enabled, random_targets(gen, (l_max + 1) * 2 * l_max),
-               wrong_extents),
-      Catch::Matchers::ContainsSubstring(
-          "requires a spherical-harmonic face mesh (L + 1, 2 L + 1)"));
+  namespace dense = helpers::dense;
+  const double f = ::Ccz4::fd::System::f;
+  REQUIRE(f == 1.0);
+  struct State {
+    gp::PotentialVector u;
+    std::vector<double> speeds;
+    std::vector<double> mesh_velocities;
+  };
+  const auto potentials = [](const double lapse, const double shift_x) {
+    gp::PotentialVector u{};
+    u[gp::PotentialIndex::conformal_factor] = 1.0;
+    u[gp::PotentialIndex::lapse] = lapse;
+    u[gp::PotentialIndex::shift] = shift_x;
+    return u;
+  };
+  const double r43 = std::sqrt(4.0 / 3.0);
+  const std::vector<State> states{
+      {potentials(1.0, 0.0),
+       {0.0, 1.0, -1.0, std::sqrt(2.0), -std::sqrt(2.0), r43, -r43},
+       {0.3, -0.3, 0.0, -1.0, 1.0}},
+      {potentials(0.5, 1.0),
+       {0.0, 0.5, 1.5, 2.0, 0.5 + std::sqrt(1.25), 0.5 - std::sqrt(1.25),
+        0.5 + std::sqrt(19.0 / 12.0), 0.5 - std::sqrt(19.0 / 12.0)},
+       {0.3, -0.3, 0.0, -0.5, -1.5}},
+      {potentials(2.0, 0.0),
+       {0.0, 2.0, -2.0, 1.0, -1.0, r43, -r43},
+       {0.3, -0.3, 0.0, -2.0, 2.0}}};
+  const std::array<double, 3> normal{{1.0, 0.0, 0.0}};
+  struct Point {
+    size_t state;
+    double v_n;
+  };
+  std::vector<Point> points{};
+  for (size_t state = 0; state < states.size(); ++state) {
+    for (const double v_n : states[state].mesh_velocities) {
+      points.push_back({state, v_n});
+    }
+  }
+  const size_t n = points.size();
+  const auto make_raw_side = [&](const double sign) {
+    RawSide side{helpers::ChartData{n}, gp::Tags::PotentialGradients::type{n},
+                 tnsr::i<DataVector, 3>{n}};
+    DataVector v_n{n};
+    for (size_t s = 0; s < n; ++s) {
+      const auto random_fields = helpers::random_state(gen, 0.0, 0.0, 0.3);
+      side.chart.set(s, states[points[s].state].u, random_fields.w);
+      gp::set_gradients_at(make_not_null(&side.q), s, random_fields.q);
+      for (size_t i = 0; i < 3; ++i) {
+        side.normal.get(i)[s] = sign * gsl::at(normal, i);
+      }
+      v_n[s] = sign * points[s].v_n;
+    }
+    side.normal_dot_mesh_velocity = Scalar<DataVector>{v_n};
+    return side;
+  };
+  const RawSide interior_raw = make_raw_side(1.0);
+  const RawSide exterior_raw = make_raw_side(-1.0);
+  std::vector<dense::Matrix> normal_matrices{};
+  std::vector<dense::FamilyReference> references{};
+  for (const auto& state : states) {
+    normal_matrices.push_back(dense::normal_matrix(state.u, normal, f));
+    references.emplace_back(normal_matrices.back(), normal, state.speeds);
+    CHECK(references.back().family().annihilation_residual < 1.0e-13);
+  }
+  const auto expected = [&](const Side& interior, const Side& exterior,
+                            const size_t s, const double upwind,
+                            const double sigma_p, const double sigma_t,
+                            const double sigma_g) {
+    const auto y_int = target_at(interior.w, interior.q, s);
+    const auto y_ext = target_at(exterior.w, exterior.q, s);
+    const double v_n = points[s].v_n;
+    const dense::Matrix& a = normal_matrices[points[s].state];
+    const dense::Matrix dissipation = references[points[s].state].dissipation(
+        upwind, sigma_p, sigma_t, sigma_g, v_n);
+    std::array<double, n43> result{};
+    for (size_t row = 0; row < n43; ++row) {
+      double value = 0.0;
+      for (size_t column = 0; column < n43; ++column) {
+        const double jump = gsl::at(y_ext, column) - gsl::at(y_int, column);
+        value += (a(row, column) + (row == column ? v_n : 0.0) +
+                  dissipation(row, column)) *
+                 jump;
+      }
+      gsl::at(result, row) = -0.5 * value;
+    }
+    return result;
+  };
+  const auto check_rows = [](const std::array<double, n43>& actual,
+                             const std::array<double, n43>& expected_row) {
+    double scale = 1.0;
+    for (const double x : expected_row) {
+      scale = std::max(scale, std::abs(x));
+    }
+    for (size_t row = 0; row < n43; ++row) {
+      CHECK(std::isfinite(gsl::at(actual, row)));
+      CHECK(gsl::at(actual, row) ==
+            approx(gsl::at(expected_row, row)).scale(scale).epsilon(1.0e-10));
+    }
+  };
+  const auto check_no_potential_correction = [n](const Output& output) {
+    for (size_t a = 0; a < gp::number_of_potentials; ++a) {
+      CHECK(output.u.get(a) == DataVector(n, 0.0));
+    }
+  };
+  for (const auto external_correction :
+       {ExternalCorrection::Central, ExternalCorrection::Upwind,
+        ExternalCorrection::DoubledDissipation}) {
+    const double factor =
+        gp::BoundaryCorrections::external_upwind_factor(external_correction);
+    CAPTURE(factor);
+    const Correction correction{external_correction, 0.0, 1.0, 0.0};
+    double largest_speed = 0.0;
+    const Side interior =
+        package(correction, interior_raw, make_not_null(&largest_speed));
+    const Side exterior =
+        package(correction, exterior_raw, make_not_null(&largest_speed));
+    const Output external =
+        boundary_terms<true>(correction, interior, exterior);
+    const Output internal =
+        boundary_terms<false>(correction, interior, exterior);
+    check_no_potential_correction(external);
+    check_no_potential_correction(internal);
+    for (size_t s = 0; s < n; ++s) {
+      CAPTURE(points[s].state);
+      CAPTURE(points[s].v_n);
+      check_rows(target_at(external.w, external.q, s),
+                 expected(interior, exterior, s, factor, 0.0, 0.0, 0.0));
+      check_rows(target_at(internal.w, internal.q, s),
+                 expected(interior, exterior, s, 1.0, 0.0, 1.0, 0.0));
+    }
+  }
+  {
+    const Correction correction{ExternalCorrection::Upwind, 0.7, 0.7, 0.7};
+    double largest_speed = 0.0;
+    const Side interior =
+        package(correction, interior_raw, make_not_null(&largest_speed));
+    const Side exterior =
+        package(correction, exterior_raw, make_not_null(&largest_speed));
+    const Output internal =
+        boundary_terms<false>(correction, interior, exterior);
+    for (size_t s = 0; s < n; ++s) {
+      CAPTURE(points[s].state);
+      CAPTURE(points[s].v_n);
+      check_rows(target_at(internal.w, internal.q, s),
+                 expected(interior, exterior, s, 1.0, 0.7, 0.7, 0.7));
+    }
+  }
+}
+
+// The sign of the moving correction on single characteristic modes: a jump
+// along a mode of inertial RHS speed mu (A_n r = mu r) is weighted by
+// -1/2 (mu + v_n + |mu + v_n| + sigma), so after the lift it receives
+// max(mu + v_n, 0) + sigma / 2, the stationary (tangential and GammaHat-b)
+// modes max(v_n, 0) + sigma / 2, for velocities on both sides of every speed
+// (crossings). External faces omit sigma.
+void test_moving_upwind_sign(const double sigma) {
+  CAPTURE(sigma);
+  gp::PotentialVector u{};
+  u[gp::PotentialIndex::lapse] = 0.8;
+  u[gp::PotentialIndex::conformal_factor] = 0.9;
+  u[gp::PotentialIndex::shift] = 0.1;
+  const std::array<double, 3> normal{{0.6, 0.0, 0.8}};
+  const gp::LogMetricChart chart{gp::Matrix3{}};
+  const gp::NormalCharacteristics characteristics{chart, u, normal,
+                                                  ::Ccz4::fd::System::f};
+  const Correction correction{ExternalCorrection::Upwind, sigma, sigma, sigma};
+  const auto check_mode = [&](const gp::VelocityVector& mode_w,
+                              const gp::GradientVector& mode_q,
+                              const double speed, const double v) {
+    Side interior{gp::Tags::PackagedVelocities::type{1_st, 0.0},
+                  gp::Tags::PackagedGradients::type{1_st, 0.0},
+                  gp::Tags::PackagedPotentials::type{1_st, 0.0},
+                  tnsr::i<DataVector, 3>{1_st}, Scalar<DataVector>{1_st, v}};
+    gp::set_potentials_at(make_not_null(&interior.u), 0, u);
+    for (size_t i = 0; i < 3; ++i) {
+      interior.normal.get(i) = gsl::at(normal, i);
+    }
+    Side exterior = interior;
+    gp::set_velocities_at(make_not_null(&exterior.w), 0, mode_w);
+    gp::set_gradients_at(make_not_null(&exterior.q), 0, mode_q);
+    for (auto& component : exterior.normal) {
+      component *= -1.0;
+    }
+    get(exterior.normal_dot_mesh_velocity) = -v;
+    const Output internal =
+        boundary_terms<false>(correction, interior, exterior);
+    const auto actual = target_at(internal.w, internal.q, 0);
+    const Output external =
+        boundary_terms<true>(correction, interior, exterior);
+    const auto external_actual = target_at(external.w, external.q, 0);
+    const auto mode = target_at(exterior.w, exterior.q, 0);
+    const double shifted = speed + v;
+    const double internal_factor = -0.5 * (shifted + std::abs(shifted) + sigma);
+    const double external_factor = -0.5 * (shifted + std::abs(shifted));
+    double scale = 1.0;
+    for (const double x : mode) {
+      scale = std::max(scale, std::abs(x));
+    }
+    CAPTURE(speed);
+    CAPTURE(v);
+    for (size_t row = 0; row < n43; ++row) {
+      CHECK(gsl::at(actual, row) == approx(internal_factor * gsl::at(mode, row))
+                                        .scale(scale)
+                                        .epsilon(1e-12));
+      CHECK(gsl::at(external_actual, row) ==
+            approx(external_factor * gsl::at(mode, row))
+                .scale(scale)
+                .epsilon(1e-12));
+    }
+  };
+  for (size_t k = 0; k < gp::number_of_normal_components; ++k) {
+    CAPTURE(k);
+    const double speed = gp::NormalCharacteristics::is_kernel_field(k)
+                             ? 0.0
+                             : gsl::at(characteristics.speeds(), k);
+    gp::NormalSubspaceVector unit{};
+    gsl::at(unit, k) = 1.0;
+    gp::VelocityVector mode_w{};
+    gp::GradientVector mode_q{};
+    gp::embed_normal_subspace_vector(
+        make_not_null(&mode_w), make_not_null(&mode_q), normal,
+        characteristics.normal_fields_from_characteristic_fields(unit));
+    for (const double v :
+         {-std::abs(speed) - 0.3, -0.2, 0.0, 0.2, std::abs(speed) + 0.3}) {
+      check_mode(mode_w, mode_q, speed, v);
+    }
+  }
+  // A stationary tangential-gradient mode J(-Kt) + (0, t).
+  {
+    gp::GradientVector tangential{};
+    const std::array<double, 3> tangent{{0.8, 0.0, -0.6}};
+    for (size_t i = 0; i < 3; ++i) {
+      gsl::at(gsl::at(tangential, i), gp::PotentialIndex::lapse) =
+          gsl::at(tangent, i);
+      gsl::at(gsl::at(tangential, i), gp::PotentialIndex::shift + 1) =
+          -0.5 * gsl::at(tangent, i);
+    }
+    gp::VelocityVector mode_w{};
+    gp::GradientVector mode_q{};
+    characteristics.full_fields_from_characteristic_fields(
+        make_not_null(&mode_w), make_not_null(&mode_q), normal,
+        gp::NormalSubspaceVector{}, tangential);
+    for (const double v : {-0.7, 0.0, 0.4}) {
+      check_mode(mode_w, mode_q, 0.0, v);
+    }
+  }
+  // The potential: incoming for v_n > 0 (the face moves outward).
+  for (const double v : {-0.6, 0.0, 0.45}) {
+    Side interior{gp::Tags::PackagedVelocities::type{1_st, 0.0},
+                  gp::Tags::PackagedGradients::type{1_st, 0.0},
+                  gp::Tags::PackagedPotentials::type{1_st, 0.0},
+                  tnsr::i<DataVector, 3>{1_st}, Scalar<DataVector>{1_st, v}};
+    gp::set_potentials_at(make_not_null(&interior.u), 0, u);
+    for (size_t i = 0; i < 3; ++i) {
+      interior.normal.get(i) = gsl::at(normal, i);
+    }
+    Side exterior = interior;
+    exterior.u.get(gp::PotentialIndex::lapse) += 0.25;
+    const Output internal =
+        boundary_terms<false>(correction, interior, exterior);
+    const Output external =
+        boundary_terms<true>(correction, interior, exterior);
+    CHECK(internal.u.get(gp::PotentialIndex::lapse)[0] ==
+          approx(-(std::max(v, 0.0) + 0.5) * 0.25));
+    CHECK(external.u.get(gp::PotentialIndex::lapse)[0] ==
+          approx(-std::max(v, 0.0) * 0.25));
+    for (size_t a = 0; a < gp::number_of_potentials; ++a) {
+      if (a != gp::PotentialIndex::lapse) {
+        CHECK(internal.u.get(a)[0] == 0.0);
+      }
+    }
+  }
+}
+
+// The old shell-side filter of the assembled face correction, independently
+// applied with the reference native filters to the gradient corrections.
+void apply_reference_face_filter(const gsl::not_null<Targets*> targets,
+                                 const ReferenceFilters& reference) {
+  for (auto& [kind, components] : filtered_blocks(targets)) {
+    const size_t k = static_cast<size_t>(kind);
+    const Matrix& filter = gsl::at(reference.packed, k);
+    const size_t n = components.front()->size();
+    const size_t block_size = filter.columns() / n;
+    const size_t groups = components.size() / block_size;
+    for (size_t g = 0; g < groups; ++g) {
+      std::vector<DataVector*> group(
+          components.begin() + static_cast<std::ptrdiff_t>(g * block_size),
+          components.begin() +
+              static_cast<std::ptrdiff_t>((g + 1) * block_size));
+      const DataVector result = matrix_times(filter, packed(group));
+      for (size_t c = 0; c < block_size; ++c) {
+        for (size_t j = 0; j < n; ++j) {
+          (*group[c])[j] = result[j + n * c];
+        }
+      }
+    }
+  }
+}
+
+// The shell-side filter of the face correction is superseded: the correction
+// no longer has the hook (so the generic optional hook does nothing), and on
+// a round shell the angularly projected fit of a face-lifted gradient
+// correction is the same with and without the former cutoff, because the
+// retained gradient tests annihilate the discarded part. The raw fits differ.
+template <typename T>
+concept HasBoundaryFilterHook =
+    requires(const T& correction, Targets targets, const Mesh<2>& face_mesh) {
+      correction.dg_filter_boundary_correction(make_not_null(&targets),
+                                               face_mesh, true);
+    };
+
+void test_superseded_shell_face_filter(const gsl::not_null<std::mt19937*> gen) {
+  static_assert(not HasBoundaryFilterHook<Correction>);
+
+  const size_t l_max = 7;
+  const size_t modes_to_kill = 4;
+  const size_t radial_size = 4;
+  const auto shell = helpers::make_shell_geometry(
+      radial_size, l_max, domain::CoordinateMaps::Distribution::Linear);
+  const gp::LocalOperators operators{
+      shell.geometry.mesh, shell.geometry.inverse_jacobian,
+      shell.geometry.det_inverse_jacobian, modes_to_kill};
+  const ReferenceFilters reference = reference_filters(l_max, modes_to_kill);
+  const size_t angular_size = ylm::get_spherepack_cache(l_max).physical_size();
+  const size_t number_of_points = shell.geometry.mesh.number_of_grid_points();
+  // A band-limited face correction and its formerly filtered version.
+  const Targets face_correction = band_limited_targets(gen, l_max);
+  Targets filtered_face_correction = face_correction;
+  apply_reference_face_filter(make_not_null(&filtered_face_correction),
+                              reference);
+  // The lift onto the inner radial face: a constant (angle-independent)
+  // factor at the face nodes, as for the strong lift on a round shell.
+  const auto fitted = [&](const Targets& correction) {
+    gp::Tags::GradientTarget::type volume_targets{number_of_points, 0.0};
+    for (size_t i = 0; i < 3; ++i) {
+      for (size_t a = 0; a < gp::number_of_potentials; ++a) {
+        for (size_t j = 0; j < angular_size; ++j) {
+          volume_targets.get(i, a)[radial_size * j] =
+              3.0 * get<gp::Tags::GradientTarget>(correction).get(i, a)[j];
+        }
+      }
+    }
+    std::array<std::array<const DataVector*, gp::number_of_potentials>, 3>
+        targets{};
+    std::array<const DataVector*, gp::number_of_potentials> provisional{};
+    const DataVector zero{number_of_points, 0.0};
+    for (size_t a = 0; a < gp::number_of_potentials; ++a) {
+      gsl::at(provisional, a) = &zero;
+      for (size_t i = 0; i < 3; ++i) {
+        gsl::at(gsl::at(targets, i), a) = &volume_targets.get(i, a);
+      }
+    }
+    std::array<DataVector, gp::number_of_potentials> rates{};
+    operators.fit_from_provisional(make_not_null(&rates), targets, provisional);
+    return rates;
+  };
+  auto rates = fitted(face_correction);
+  auto filtered_rates = fitted(filtered_face_correction);
+  double raw_difference = 0.0;
+  double scale = 0.0;
+  for (size_t a = 0; a < gp::number_of_potentials; ++a) {
+    raw_difference =
+        std::max(raw_difference,
+                 max(abs(gsl::at(rates, a) - gsl::at(filtered_rates, a))));
+    scale = std::max(scale, max(abs(gsl::at(rates, a))));
+  }
+  CHECK(raw_difference > 1.0e-6 * scale);
+  const auto project =
+      [&operators](
+          const gsl::not_null<std::array<DataVector, gp::number_of_potentials>*>
+              fields) {
+        operators.apply_shell_angular_projection(
+            {{&(*fields)[0], &(*fields)[1], &(*fields)[2], &(*fields)[3],
+              &(*fields)[4], &(*fields)[5], &(*fields)[6], &(*fields)[7],
+              &(*fields)[8], &(*fields)[9]}});
+      };
+  project(make_not_null(&rates));
+  project(make_not_null(&filtered_rates));
+  for (size_t a = 0; a < gp::number_of_potentials; ++a) {
+    CAPTURE(a);
+    CHECK_ITERABLE_CUSTOM_APPROX(
+        gsl::at(rates, a), gsl::at(filtered_rates, a),
+        Approx::custom().epsilon(1.0e-10).scale(scale));
+  }
 }
 
 void test_options_and_errors(const gsl::not_null<std::mt19937*> gen) {
@@ -1149,22 +1666,19 @@ void test_options_and_errors(const gsl::not_null<std::mt19937*> gen) {
           "  ExternalCorrection: DoubledDissipation\n"
           "  PropagatingScalarPenalty: 0.5\n"
           "  StationaryGradientScalarPenalty: 0.25\n"
-          "  GammaHatMinusBScalarPenalty: 0.75\n"
-          "  ShellBoundaryModesToKill: 4\n");
+          "  GammaHatMinusBScalarPenalty: 0.75\n");
   const auto* const typed = dynamic_cast<const Correction*>(created.get());
   REQUIRE(typed != nullptr);
   CHECK(typed->external_correction() == ExternalCorrection::DoubledDissipation);
   CHECK(typed->propagating_scalar_penalty() == 0.5);
   CHECK(typed->stationary_gradient_scalar_penalty() == 0.25);
   CHECK(typed->gamma_hat_minus_b_scalar_penalty() == 0.75);
-  CHECK(typed->shell_boundary_modes_to_kill() == std::optional<size_t>{4});
   const auto serialized = serialize_and_deserialize(*typed);
   CHECK(serialized.external_correction() ==
         ExternalCorrection::DoubledDissipation);
   CHECK(serialized.propagating_scalar_penalty() == 0.5);
   CHECK(serialized.stationary_gradient_scalar_penalty() == 0.25);
   CHECK(serialized.gamma_hat_minus_b_scalar_penalty() == 0.75);
-  CHECK(serialized.shell_boundary_modes_to_kill() == std::optional<size_t>{4});
   const auto clone = typed->get_clone();
   const auto& typed_clone = dynamic_cast<const Correction&>(*clone);
   CHECK(typed_clone.external_correction() ==
@@ -1172,60 +1686,8 @@ void test_options_and_errors(const gsl::not_null<std::mt19937*> gen) {
   CHECK(typed_clone.propagating_scalar_penalty() == 0.5);
   CHECK(typed_clone.stationary_gradient_scalar_penalty() == 0.25);
   CHECK(typed_clone.gamma_hat_minus_b_scalar_penalty() == 0.75);
-  CHECK(typed_clone.shell_boundary_modes_to_kill() == std::optional<size_t>{4});
-  // The serialized and cloned cutoffs filter like the original.
-  {
-    const Mesh<2> face_mesh = shell_face_mesh(4);
-    const Targets input =
-        random_targets(gen, face_mesh.number_of_grid_points());
-    const Targets expected = filtered(*typed, input, face_mesh);
-    CHECK(expected != input);
-    CHECK(filtered(serialized, input, face_mesh) == expected);
-    CHECK(filtered(typed_clone, input, face_mesh) == expected);
-  }
-  // None and zero removed bands parse and are distinct; None survives
-  // serialization.
-  for (const auto& [value, expected] :
-       std::array<std::pair<std::string, std::optional<size_t>>, 2>{
-           {{"None", std::nullopt}, {"0", size_t{0}}}}) {
-    CAPTURE(value);
-    const auto parsed = TestHelpers::test_creation<
-        std::unique_ptr<evolution::BoundaryCorrection>, Metavariables>(
-        "UpwindGradientProjection:\n"
-        "  ExternalCorrection: Upwind\n"
-        "  PropagatingScalarPenalty: 1.0\n"
-        "  StationaryGradientScalarPenalty: 1.0\n"
-        "  GammaHatMinusBScalarPenalty: 0.0\n"
-        "  ShellBoundaryModesToKill: " +
-        value + "\n");
-    const auto& parsed_typed = dynamic_cast<const Correction&>(*parsed);
-    CHECK(parsed_typed.shell_boundary_modes_to_kill() == expected);
-    CHECK(serialize_and_deserialize(parsed_typed)
-              .shell_boundary_modes_to_kill() == expected);
-  }
-  // The option is required: an input without it fails to parse.
-  CHECK_THROWS_WITH(
-      (TestHelpers::test_creation<
-          std::unique_ptr<evolution::BoundaryCorrection>, Metavariables>(
-          "UpwindGradientProjection:\n"
-          "  ExternalCorrection: Upwind\n"
-          "  PropagatingScalarPenalty: 1.0\n"
-          "  StationaryGradientScalarPenalty: 1.0\n"
-          "  GammaHatMinusBScalarPenalty: 0.0\n")),
-      Catch::Matchers::ContainsSubstring("ShellBoundaryModesToKill"));
-  CHECK_THROWS_WITH(
-      (TestHelpers::test_creation<
-          std::unique_ptr<evolution::BoundaryCorrection>, Metavariables>(
-          "UpwindGradientProjection:\n"
-          "  ExternalCorrection: Upwind\n"
-          "  PropagatingScalarPenalty: 1.0\n"
-          "  StationaryGradientScalarPenalty: 1.0\n"
-          "  GammaHatMinusBScalarPenalty: 0.0\n"
-          "  ShellBoundaryModesToKill: -1\n")),
-      Catch::Matchers::ContainsSubstring("ShellBoundaryModesToKill"));
 
-  // The remaining enum values parse; every option is required and every
-  // penalty has a zero lower bound.
+  // The remaining enum values parse and every penalty has a zero lower bound.
   {
     const auto central = TestHelpers::test_creation<
         std::unique_ptr<evolution::BoundaryCorrection>, Metavariables>(
@@ -1233,8 +1695,7 @@ void test_options_and_errors(const gsl::not_null<std::mt19937*> gen) {
         "  ExternalCorrection: Central\n"
         "  PropagatingScalarPenalty: 0.5\n"
         "  StationaryGradientScalarPenalty: 0.5\n"
-        "  GammaHatMinusBScalarPenalty: 0.0\n"
-        "  ShellBoundaryModesToKill: None\n");
+        "  GammaHatMinusBScalarPenalty: 0.0\n");
     const auto& central_typed = dynamic_cast<const Correction&>(*central);
     CHECK(central_typed.external_correction() == ExternalCorrection::Central);
     CHECK(central_typed.stationary_gradient_scalar_penalty() == 0.5);
@@ -1246,8 +1707,7 @@ void test_options_and_errors(const gsl::not_null<std::mt19937*> gen) {
                 "  ExternalCorrection: Upwind\n"
                 "  PropagatingScalarPenalty: 1.0\n"
                 "  StationaryGradientScalarPenalty: 1.0\n"
-                "  GammaHatMinusBScalarPenalty: 0.0\n"
-                "  ShellBoundaryModesToKill: None\n"))
+                "  GammaHatMinusBScalarPenalty: 0.0\n"))
             .external_correction() == ExternalCorrection::Upwind);
 
   CHECK_THROWS_WITH(
@@ -1257,8 +1717,7 @@ void test_options_and_errors(const gsl::not_null<std::mt19937*> gen) {
           "  ExternalCorrection: Upwind\n"
           "  PropagatingScalarPenalty: -0.5\n"
           "  StationaryGradientScalarPenalty: 1.0\n"
-          "  GammaHatMinusBScalarPenalty: 0.0\n"
-          "  ShellBoundaryModesToKill: None\n")),
+          "  GammaHatMinusBScalarPenalty: 0.0\n")),
       Catch::Matchers::ContainsSubstring(
           "Value -0.5 is below the lower bound of 0"));
   CHECK_THROWS_WITH(
@@ -1268,8 +1727,7 @@ void test_options_and_errors(const gsl::not_null<std::mt19937*> gen) {
           "  ExternalCorrection: Upwind\n"
           "  PropagatingScalarPenalty: 1.0\n"
           "  StationaryGradientScalarPenalty: -0.75\n"
-          "  GammaHatMinusBScalarPenalty: 0.0\n"
-          "  ShellBoundaryModesToKill: None\n")),
+          "  GammaHatMinusBScalarPenalty: 0.0\n")),
       Catch::Matchers::ContainsSubstring(
           "Value -0.75 is below the lower bound of 0"));
   CHECK_THROWS_WITH(
@@ -1279,8 +1737,7 @@ void test_options_and_errors(const gsl::not_null<std::mt19937*> gen) {
           "  ExternalCorrection: Upwind\n"
           "  PropagatingScalarPenalty: 1.0\n"
           "  StationaryGradientScalarPenalty: 1.0\n"
-          "  GammaHatMinusBScalarPenalty: -0.25\n"
-          "  ShellBoundaryModesToKill: None\n")),
+          "  GammaHatMinusBScalarPenalty: -0.25\n")),
       Catch::Matchers::ContainsSubstring(
           "Value -0.25 is below the lower bound of 0"));
   CHECK_THROWS_WITH(
@@ -1290,12 +1747,11 @@ void test_options_and_errors(const gsl::not_null<std::mt19937*> gen) {
           "  ExternalCorrection: OneSided\n"
           "  PropagatingScalarPenalty: 1.0\n"
           "  StationaryGradientScalarPenalty: 1.0\n"
-          "  GammaHatMinusBScalarPenalty: 0.0\n"
-          "  ShellBoundaryModesToKill: None\n")),
+          "  GammaHatMinusBScalarPenalty: 0.0\n")),
       Catch::Matchers::ContainsSubstring(
           "Failed to convert \"OneSided\" to ExternalCorrection"));
   CHECK_THROWS_WITH(
-      (Correction{ExternalCorrection::Upwind, 1.0, -0.5, 0.0, std::nullopt}),
+      (Correction{ExternalCorrection::Upwind, 1.0, -0.5, 0.0}),
       Catch::Matchers::ContainsSubstring(
           "The scalar jump penalties must be finite and nonnegative"));
 
@@ -1309,7 +1765,7 @@ void test_options_and_errors(const gsl::not_null<std::mt19937*> gen) {
 }
 }  // namespace
 
-// [[TimeOut, 30]]
+// [[TimeOut, 60]]
 SPECTRE_TEST_CASE(
     "Unit.Evolution.Systems.Ccz4.GradientProjection.UpwindGradientProjection",
     "[Unit][Evolution]") {
@@ -1324,7 +1780,12 @@ SPECTRE_TEST_CASE(
   test_group_penalties(make_not_null(&gen));
   test_unequal_conformal_factors(make_not_null(&gen));
   test_package_errors(make_not_null(&gen));
-  test_shell_boundary_filter(make_not_null(&gen));
-  test_shell_boundary_filter_activation(make_not_null(&gen));
+  test_relative_upwinding(make_not_null(&gen));
+  test_moving_collisions(make_not_null(&gen));
+  test_complete_repeated_eigenspaces(make_not_null(&gen));
+  for (const double sigma : {0.0, 1.0}) {
+    test_moving_upwind_sign(sigma);
+  }
+  test_superseded_shell_face_filter(make_not_null(&gen));
   test_options_and_errors(make_not_null(&gen));
 }

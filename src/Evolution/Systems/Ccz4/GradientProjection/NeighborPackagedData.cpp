@@ -39,6 +39,7 @@
 #include "Evolution/Systems/Ccz4/GradientProjection/Chart.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/Tags.hpp"
 #include "Evolution/Systems/Ccz4/Tags.hpp"
+#include "NumericalAlgorithms/DiscontinuousGalerkin/ProjectToBoundary.hpp"
 #include "NumericalAlgorithms/Spectral/Basis.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "PointwiseFunctions/GeneralRelativity/Tags.hpp"
@@ -53,7 +54,8 @@ PackagedFaceData package_finite_difference_face(
     Variables<System::variables_tag_list> reconstructed_vars,
     const tnsr::i<DataVector, 3>& normal_covector,
     const BoundaryCorrections::UpwindGradientProjection& boundary_correction,
-    const Direction<3>& direction) {
+    const Direction<3>& direction,
+    const std::optional<tnsr::I<DataVector, 3>>& mesh_velocity) {
   ::Ccz4::fd::enforce_algebraic_constraints(
       make_not_null(&get<::Ccz4::Tags::ConformalMetric<DataVector, 3>>(
           reconstructed_vars)),
@@ -62,7 +64,7 @@ PackagedFaceData package_finite_difference_face(
   PackagedFaceData packaged{reconstructed_vars.number_of_grid_points()};
   evolution::dg::Actions::detail::dg_package_data<System>(
       make_not_null(&packaged), boundary_correction, reconstructed_vars,
-      normal_covector, {std::nullopt}, direction, System::variables_tag_list{});
+      normal_covector, mesh_velocity, direction, System::variables_tag_list{});
   return packaged;
 }
 
@@ -81,9 +83,8 @@ DirectionalIdMap<3, DataVector> NeighborPackagedData::apply(
         "The CCZ4 gradient-projection DG-FD coupling requires the "
         "UpwindGradientProjection boundary correction.");
   }
-  if (db::get<domain::Tags::MeshVelocity<3>>(box).has_value()) {
-    ERROR("Moving meshes are not supported by the CCZ4 DG-FD coupling.");
-  }
+  const std::optional<tnsr::I<DataVector, 3>>& volume_mesh_velocity =
+      db::get<domain::Tags::MeshVelocity<3>>(box);
 
   const Mesh<3>& dg_mesh = db::get<domain::Tags::Mesh<3>>(box);
   const Mesh<3>& subcell_mesh =
@@ -162,9 +163,28 @@ DirectionalIdMap<3, DataVector> NeighborPackagedData::apply(
           subcell_mesh.extents().slice_away(direction.dimension()));
     }
 
+    // The mesh velocity on the DG face (as in the DG face packaging),
+    // projected to the FD face like the normal. It is the same physical
+    // velocity on both sides of the face.
+    std::optional<tnsr::I<DataVector, 3>> face_mesh_velocity{};
+    if (volume_mesh_velocity.has_value()) {
+      tnsr::I<DataVector, 3> dg_face_velocity{
+          face_mesh.number_of_grid_points()};
+      ::dg::project_tensor_to_boundary(make_not_null(&dg_face_velocity),
+                                       *volume_mesh_velocity, dg_mesh,
+                                       direction);
+      face_mesh_velocity = tnsr::I<DataVector, 3>{number_of_face_points};
+      for (size_t i = 0; i < 3; ++i) {
+        face_mesh_velocity->get(i) = evolution::dg::subcell::fd::project(
+            dg_face_velocity.get(i), face_mesh,
+            subcell_mesh.extents().slice_away(direction.dimension()));
+      }
+    }
+
     const PackagedFaceData packaged = package_finite_difference_face(
         std::move(vars_on_face), normal_covector,
-        dynamic_cast<const Correction&>(boundary_correction), direction);
+        dynamic_cast<const Correction&>(boundary_correction), direction,
+        face_mesh_velocity);
     const PackagedFaceData dg_packaged =
         evolution::dg::subcell::fd::reconstruct(
             packaged, dg_mesh.slice_away(direction.dimension()),

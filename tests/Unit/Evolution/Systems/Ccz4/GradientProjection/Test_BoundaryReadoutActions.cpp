@@ -329,7 +329,7 @@ CacheTuple cache(std::unique_ptr<TimeStepper> stepper,
           kappa_3,
           std::move(events_and_triggers),
           std::make_unique<gp::BoundaryCorrections::UpwindGradientProjection>(
-              external, 0.0, 1.0, 0.0, std::nullopt),
+              external, 0.0, 1.0, 0.0),
           ::dg::Formulation::StrongInertial,
           creator.external_boundary_conditions(),
           std::make_unique<Minkowski>(),
@@ -1089,7 +1089,7 @@ void test_finite_difference_element() {
           creator.external_boundary_conditions(),
           std::make_unique<gp::BoundaryCorrections::UpwindGradientProjection>(
               gp::BoundaryCorrections::ExternalCorrection::Upwind, 0.0, 1.0,
-              0.0, std::nullopt)},
+              0.0)},
       tuples::TaggedTuple<domain::Tags::FunctionsOfTimeInitialize>{}};
   const ElementId<3> id =
       initial_element_ids(creator.initial_refinement_levels())[0];

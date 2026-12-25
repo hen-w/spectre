@@ -16,7 +16,6 @@
 #include "Evolution/Systems/Ccz4/GradientProjection/Tags.hpp"
 #include "Evolution/Systems/Ccz4/Tags.hpp"
 #include "NumericalAlgorithms/DiscontinuousGalerkin/Formulation.hpp"
-#include "Options/Auto.hpp"
 #include "Options/String.hpp"
 #include "Utilities/Serialization/CharmPupable.hpp"
 #include "Utilities/TMPL.hpp"
@@ -24,8 +23,6 @@
 /// \cond
 template <size_t Dim>
 class Direction;
-template <size_t Dim>
-class Mesh;
 namespace gsl {
 template <typename T>
 class not_null;
@@ -97,9 +94,10 @@ std::ostream& operator<<(std::ostream& os,
  * Gamma-driver parameter `Ccz4::fd::System::f`. Equal penalties reduce the
  * penalty term to \f$\sigma_pI_{43}\f$, the previous componentwise scalar
  * penalty. The corrections are written to the targets of
- * `Ccz4::GradientProjection::Tags::RhsTargets`. On internal faces the
- * potential slots receive \f$\frac12\mathcal L_f(u^+-u^-)\f$, so that after
- * lifting they hold \f$R-S_uu\f$; on external faces they receive nothing.
+ * `Ccz4::GradientProjection::Tags::RhsTargets`. On internal faces of a static
+ * mesh the potential slots receive \f$\frac12\mathcal L_f(u^+-u^-)\f$, so
+ * that after lifting they hold \f$R-S_uu\f$; on external faces of a static
+ * mesh they receive nothing.
  * Only the local normal is used; the packaged neighbor normal is ignored.
  *
  * On external faces the exterior state comes from the boundary condition and
@@ -111,31 +109,24 @@ std::ostream& operator<<(std::ostream& os,
  * correction: their rates are computed from the corrected targets by
  * `FinalizeTimeDerivative`.
  *
- * On the spherical-harmonic side of an internal face whose neighbor
- * connection is not conforming in the block topology (a wedge-shell
- * interface), `dg_filter_boundary_correction` filters the assembled
- * correction before it is lifted, when `ShellBoundaryModesToKill` has a
- * value \f$k\f$. It applies the native hard tensor spherical-harmonic filter
- * \f$I+\Delta\f$, with \f$\Delta\f$ from `ylm::TensorYlm::fill_filter` with
- * Spherepack normalization, \f$k\f$ removed bands and no exponential roll-off,
- * to the Spherepack coefficients of the Cartesian components of each tensor
- * of the velocity and gradient corrections, with no mass or radial weight:
- *
- * - \f$a_t\f$: symmetric rank two (`tnsr::ii` storage), through `stf_decode`
- *   and `stf_encode`, which preserve the trace-free subspace;
- * - \f$K_t\f$, \f$\Theta_t\f$: scalars;
- * - \f$\hat\Gamma_t\f$, \f$b_t\f$, \f$(D_i\phi)_t\f$, \f$(D_i\alpha)_t\f$:
- *   vectors;
- * - \f$(D_iH)_t\f$: rank three, symmetric in the last two indices
- *   (`tnsr::ijj` storage), the trace-free pair through `stf_decode` and
- *   `stf_encode`;
- * - \f$(D_i\beta^j)_t\f$: general rank two (`tnsr::ij` storage), not
- *   symmetrized.
- *
- * The derivative index of the gradients is a spatial tensor index, the
- * chart index is not. The potential-rate correction is never filtered. With
- * zero removed bands the filter still removes the tensor content of total
- * degree above \f$L\f$; without a value the hook does nothing.
+ * On a moving mesh every element also packages the signed normal mesh
+ * velocity \f$v_n=v^in_i\f$ with its own outward unit normal, and the
+ * correction uses the local value only (also on reconstructed
+ * finite-difference neighbors and external faces). The targets are grid-time
+ * rates, so the symbol of the correction is the grid-time symbol
+ * \f$A_n+v_nI\f$ on all 43 components (the central part \f$v_n[Y]\f$ is
+ * added after embedding the reduced normal flux, so the tangential-gradient
+ * slots are transported too) and its absolute value \f$|A_n+v_nI|\f$ (see
+ * `Ccz4::GradientProjection::NormalCharacteristics::
+ * apply_upwind_and_penalties`): a characteristic field of inertial
+ * propagation speed \f$\lambda\f$ along \f$n\f$ receives
+ * \f$\max(-(\lambda-v_n),0)+\sigma/2\f$ times its exterior-minus-interior
+ * jump after the lift. The potential, of inertial speed zero, receives
+ * \f$\frac12(v_n+|v_n|+1)[u]=(\max(v_n,0)+\frac12)[u]\f$ on internal faces
+ * and \f$\frac12(v_n+c|v_n|)[u]\f$, with the `ExternalCorrection` factor
+ * \f$c\f$, on external faces. The returned (unlifted) arrays carry the
+ * opposite sign. On a static mesh \f$v_n=0\f$ and the correction reduces to
+ * the one above.
  */
 class UpwindGradientProjection final : public evolution::BoundaryCorrection {
  public:
@@ -173,21 +164,9 @@ class UpwindGradientProjection final : public evolution::BoundaryCorrection {
         "recovers the previous componentwise scalar penalty."};
     static type lower_bound() { return 0.0; }
   };
-  struct ShellBoundaryModesToKill {
-    using type = Options::Auto<size_t, Options::AutoLabel::None>;
-    static constexpr Options::String help = {
-        "The number of top angular bands removed by the native tensor "
-        "spherical-harmonic filter applied to the velocity and gradient "
-        "corrections on the spherical-harmonic side of a wedge-shell "
-        "interface before they are lifted. 0 is not a bypass: it still "
-        "removes the tensor content of total degree above L. 'None' disables "
-        "this filter. It must not exceed L of a filtered face."};
-  };
-
   using options =
       tmpl::list<ExternalCorrectionOption, PropagatingScalarPenalty,
-                 StationaryGradientScalarPenalty, GammaHatMinusBScalarPenalty,
-                 ShellBoundaryModesToKill>;
+                 StationaryGradientScalarPenalty, GammaHatMinusBScalarPenalty>;
   static constexpr Options::String help = {
       "Full first-order characteristic upwind correction of the CCZ4 "
       "gradient-projection targets with group scalar jump penalties on "
@@ -197,8 +176,7 @@ class UpwindGradientProjection final : public evolution::BoundaryCorrection {
   UpwindGradientProjection(ExternalCorrection external_correction,
                            double propagating_scalar_penalty,
                            double stationary_gradient_scalar_penalty,
-                           double gamma_hat_minus_b_scalar_penalty,
-                           std::optional<size_t> shell_boundary_modes_to_kill);
+                           double gamma_hat_minus_b_scalar_penalty);
   UpwindGradientProjection(const UpwindGradientProjection&) = default;
   UpwindGradientProjection& operator=(const UpwindGradientProjection&) =
       default;
@@ -227,14 +205,12 @@ class UpwindGradientProjection final : public evolution::BoundaryCorrection {
   double gamma_hat_minus_b_scalar_penalty() const {
     return gamma_hat_minus_b_scalar_penalty_;
   }
-  const std::optional<size_t>& shell_boundary_modes_to_kill() const {
-    return shell_boundary_modes_to_kill_;
-  }
 
   using dg_package_field_tags =
       tmpl::list<Tags::PackagedVelocities, Tags::PackagedGradients,
                  Tags::PackagedPotentials,
-                 ::Ccz4::Tags::NormalCovector<DataVector, 3>>;
+                 ::Ccz4::Tags::NormalCovector<DataVector, 3>,
+                 Tags::PackagedNormalDotMeshVelocity>;
   using dg_package_data_temporary_tags = tmpl::list<>;
   using dg_package_data_volume_tags = tmpl::list<>;
   using dg_boundary_terms_volume_tags = tmpl::list<>;
@@ -243,13 +219,15 @@ class UpwindGradientProjection final : public evolution::BoundaryCorrection {
   using dg_auxiliary_package_data_volume_tags = tmpl::list<>;
   using dg_auxiliary_boundary_terms_volume_tags = tmpl::list<>;
 
-  /// Packages the chart fields of the face values and the normal. Returns
-  /// the largest characteristic speed magnitude at the face state.
+  /// Packages the chart fields of the face values, the normal and the signed
+  /// normal mesh velocity (zero without a mesh velocity). Returns the largest
+  /// characteristic speed magnitude at the face state.
   double dg_package_data(
       gsl::not_null<Tags::PackagedVelocities::type*> packaged_w,
       gsl::not_null<Tags::PackagedGradients::type*> packaged_q,
       gsl::not_null<Tags::PackagedPotentials::type*> packaged_u,
       gsl::not_null<tnsr::i<DataVector, 3>*> packaged_normal_covector,
+      gsl::not_null<Scalar<DataVector>*> packaged_normal_dot_mesh_velocity,
       const tnsr::ii<DataVector, 3>& conformal_metric,
       const Scalar<DataVector>& conformal_factor,
       const tnsr::ii<DataVector, 3>& a_tilde,
@@ -259,7 +237,7 @@ class UpwindGradientProjection final : public evolution::BoundaryCorrection {
       const tnsr::I<DataVector, 3>& b, const Tags::PotentialGradients::type& q,
       const tnsr::i<DataVector, 3>& normal_covector,
       const std::optional<tnsr::I<DataVector, 3>>& /*mesh_velocity*/,
-      const std::optional<Scalar<DataVector>>& /*normal_dot_mesh_velocity*/,
+      const std::optional<Scalar<DataVector>>& normal_dot_mesh_velocity,
       const Direction<3>& /*face_direction*/) const;
 
   template <bool ForExternalBoundary>
@@ -271,26 +249,13 @@ class UpwindGradientProjection final : public evolution::BoundaryCorrection {
       const Tags::PackagedGradients::type& q_int,
       const Tags::PackagedPotentials::type& u_int,
       const tnsr::i<DataVector, 3>& normal_covector_int,
+      const Scalar<DataVector>& normal_dot_mesh_velocity_int,
       const Tags::PackagedVelocities::type& w_ext,
       const Tags::PackagedGradients::type& q_ext,
       const Tags::PackagedPotentials::type& u_ext,
       const tnsr::i<DataVector, 3>& /*normal_covector_ext*/,
+      const Scalar<DataVector>& /*normal_dot_mesh_velocity_ext*/,
       dg::Formulation dg_formulation) const;
-
-  /*!
-   * \brief Filter the assembled correction of an internal face before it is
-   * lifted, see the class documentation.
-   *
-   * \details Does nothing unless `ShellBoundaryModesToKill` has a value,
-   * `has_nonconforming_block_connection` is true and both bases of
-   * `face_mesh` are spherical harmonics. It is an `ERROR` if it would act
-   * with more removed bands than \f$L\f$ of the face, or on a face mesh that
-   * is not \f$(L+1,2L+1)\f$ with Gauss and equiangular quadratures or that
-   * does not match the number of points of `corrections`.
-   */
-  void dg_filter_boundary_correction(
-      gsl::not_null<Tags::RhsTargets::type*> corrections,
-      const Mesh<2>& face_mesh, bool has_nonconforming_block_connection) const;
 
  private:
   ExternalCorrection external_correction_ = ExternalCorrection::Upwind;
@@ -300,7 +265,6 @@ class UpwindGradientProjection final : public evolution::BoundaryCorrection {
       std::numeric_limits<double>::signaling_NaN();
   double gamma_hat_minus_b_scalar_penalty_ =
       std::numeric_limits<double>::signaling_NaN();
-  std::optional<size_t> shell_boundary_modes_to_kill_{};
 };
 }  // namespace Ccz4::GradientProjection::BoundaryCorrections
 

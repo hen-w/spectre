@@ -50,39 +50,37 @@
 
 namespace Ccz4::GradientProjection {
 /*!
- * \brief Initialization mutator that builds the static per-element
+ * \brief Initialization mutator that builds the per-element reference
  * `LocalOperators` and adds the (empty) buffers that every right-hand side
- * evaluation fills: the right-hand-side targets `Tags::RhsTargets` and the
- * chart data `Tags::StepChartFields` and `Tags::StepCharts`.
+ * evaluation fills: the right-hand-side targets `Tags::RhsTargets`, the chart
+ * data `Tags::StepChartFields` and `Tags::StepCharts`, and the stage geometry
+ * `Tags::StageGeometry`.
  *
- * It is an `ERROR` if the grid-to-inertial map is time dependent, since the
- * cached operators are valid only for a static mesh, and on a
- * spherical-harmonic shell if `Tags::ShellAngularModesToKill` exceeds
- * \f$L\f$.
+ * \details The reference operators are built for the time-independent grid
+ * geometry (the logical-to-grid inverse Jacobian and its determinant); on a
+ * static mesh this is the inertial geometry. `Tags::StageGeometry` decides at
+ * each right-hand side whether they apply to the moving inertial geometry. It
+ * is an `ERROR` on a spherical-harmonic shell if
+ * `Tags::ShellAngularModesToKill` exceeds \f$L\f$.
  */
 struct InitializeLocalOperators {
   using const_global_cache_tags = tmpl::list<Tags::ShellAngularModesToKill>;
   using mutable_global_cache_tags = tmpl::list<>;
   using simple_tags_from_options = tmpl::list<>;
-  using simple_tags = tmpl::list<Tags::LocalOperators, Tags::RhsTargets,
-                                 Tags::StepChartFields, Tags::StepCharts>;
+  using simple_tags =
+      tmpl::list<Tags::LocalOperators, Tags::RhsTargets, Tags::StepChartFields,
+                 Tags::StepCharts, Tags::StageGeometry>;
   using compute_tags = tmpl::list<>;
   using return_tags = tmpl::list<Tags::LocalOperators>;
   using argument_tags = tmpl::list<
       domain::Tags::Mesh<3>,
-      domain::Tags::InverseJacobian<3, Frame::ElementLogical, Frame::Inertial>,
-      domain::Tags::DetInvJacobian<Frame::ElementLogical, Frame::Inertial>,
-      domain::CoordinateMaps::Tags::CoordinateMap<3, Frame::Grid,
-                                                  Frame::Inertial>,
+      domain::Tags::InverseJacobian<3, Frame::ElementLogical, Frame::Grid>,
       Tags::ShellAngularModesToKill>;
 
   static void apply(
       gsl::not_null<LocalOperators*> local_operators, const Mesh<3>& mesh,
-      const InverseJacobian<DataVector, 3, Frame::ElementLogical,
-                            Frame::Inertial>& inverse_jacobian,
-      const Scalar<DataVector>& det_inverse_jacobian,
-      const domain::CoordinateMapBase<Frame::Grid, Frame::Inertial, 3>&
-          grid_to_inertial_map,
+      const InverseJacobian<DataVector, 3, Frame::ElementLogical, Frame::Grid>&
+          inverse_jacobian_logical_to_grid,
       size_t shell_angular_modes_to_kill);
 };
 

@@ -553,8 +553,7 @@ void test_exterior_trace(const gsl::not_null<std::mt19937*> gen) {
 // upwind correction of the trace.
 void test_speed_coincidences(const gsl::not_null<std::mt19937*> gen) {
   const gp::BoundaryCorrections::UpwindGradientProjection correction{
-      gp::BoundaryCorrections::ExternalCorrection::Upwind, 0.0, 0.0, 0.0,
-      std::nullopt};
+      gp::BoundaryCorrections::ExternalCorrection::Upwind, 0.0, 0.0, 0.0};
   constexpr double f = 1.0;
   const gp::BoundaryPointGeometry geometry = round_geometry(1.1, 0.4, 12.0);
   const auto& normal = geometry.normal;
@@ -623,10 +622,12 @@ void test_speed_coincidences(const gsl::not_null<std::mt19937*> gen) {
       gp::Tags::GradientTarget::type q_correction{size_t{1}};
       gp::Tags::PotentialRateTarget::type u_correction{size_t{1}};
       // The boundary correction reads only its own normal.
+      const Scalar<DataVector> static_normal_velocity{size_t{1}, 0.0};
       correction.dg_boundary_terms<true>(
           make_not_null(&w_correction), make_not_null(&q_correction),
           make_not_null(&u_correction), w_int, q_int, packaged_u,
-          normal_covector, w_ext, q_ext, packaged_u, normal_covector,
+          normal_covector, static_normal_velocity, w_ext, q_ext, packaged_u,
+          normal_covector, static_normal_velocity,
           dg::Formulation::StrongInertial);
       const TargetPoint expected_correction =
           scaled(apply_normal(u, normal, plus(trace, y, -1.0), f), -1.0);

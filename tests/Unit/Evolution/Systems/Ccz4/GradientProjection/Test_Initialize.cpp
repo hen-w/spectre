@@ -51,6 +51,7 @@
 #include "PointwiseFunctions/InitialDataUtilities/InitialData.hpp"
 #include "PointwiseFunctions/InitialDataUtilities/Tags/InitialData.hpp"
 #include "Time/Tags/Time.hpp"
+#include "Utilities/Gsl.hpp"
 #include "Utilities/ProtocolHelpers.hpp"
 #include "Utilities/TMPL.hpp"
 
@@ -191,29 +192,50 @@ void test_check_finite_difference_options() {
   }
 }
 
-// InitializeLocalOperators passes the number of removed angular bands to the
-// operators; on a spherical-harmonic shell it must not exceed L.
+// InitializeLocalOperators builds the reference operators of the grid
+// geometry (the logical-to-grid inverse Jacobian and its determinant) and
+// passes the number of removed angular bands; on a spherical-harmonic shell it
+// must not exceed L. The grid geometry is used whether or not the
+// grid-to-inertial map moves: the stage geometry decides at each right-hand
+// side whether the reference applies.
 void test_initialize_local_operators() {
-  const auto identity_map =
-      domain::make_coordinate_map_base<Frame::Grid, Frame::Inertial>(
-          domain::CoordinateMaps::Identity<3>{});
-  const auto make_inverse_jacobian = [](const size_t size) {
-    InverseJacobian<DataVector, 3, Frame::ElementLogical, Frame::Inertial>
-        result{size, 0.0};
+  const auto make_inverse_jacobian = [](const size_t size,
+                                        const std::array<double, 3>& scales) {
+    InverseJacobian<DataVector, 3, Frame::ElementLogical, Frame::Grid> result{
+        size, 0.0};
     for (size_t i = 0; i < 3; ++i) {
-      result.get(i, i) = 1.0;
+      result.get(i, i) = gsl::at(scales, i);
     }
     return result;
   };
   const Mesh<3> cube{3, Spectral::Basis::Legendre,
                      Spectral::Quadrature::GaussLobatto};
+  // A nonuniform grid geometry: the reference mass and derivatives are those
+  // of the grid inverse Jacobian.
+  const std::array<double, 3> scales{{2.0, 0.5, 4.0}};
+  const auto grid_inverse_jacobian =
+      make_inverse_jacobian(cube.number_of_grid_points(), scales);
   gp::LocalOperators operators{};
-  gp::InitializeLocalOperators::apply(
-      make_not_null(&operators), cube,
-      make_inverse_jacobian(cube.number_of_grid_points()),
-      Scalar<DataVector>{cube.number_of_grid_points(), 1.0}, *identity_map, 6);
+  gp::InitializeLocalOperators::apply(make_not_null(&operators), cube,
+                                      grid_inverse_jacobian, 6);
   CHECK(operators.shell_angular_modes_to_kill() == 6);
   CHECK(not operators.is_spherical_shell());
+  InverseJacobian<DataVector, 3, Frame::ElementLogical, Frame::Inertial>
+      relabeled{cube.number_of_grid_points(), 0.0};
+  for (size_t i = 0; i < 3; ++i) {
+    relabeled.get(i, i) = gsl::at(scales, i);
+  }
+  const gp::LocalOperators expected{
+      cube, relabeled,
+      Scalar<DataVector>{cube.number_of_grid_points(),
+                         scales[0] * scales[1] * scales[2]},
+      6};
+  CHECK(operators == expected);
+  // The mass is the grid volume element w / det(J^{-1}): the volume of the
+  // reference cube [-1,1]^3 divided by the product of the scales.
+  CHECK(operators.volume() ==
+        approx(8.0 / (scales[0] * scales[1] * scales[2])));
+
   const Mesh<3> shell{
       {{3, 4, 7}},
       {{Spectral::Basis::Legendre, Spectral::Basis::SphericalHarmonic,
@@ -223,8 +245,8 @@ void test_initialize_local_operators() {
   CHECK_THROWS_WITH(
       gp::InitializeLocalOperators::apply(
           make_not_null(&operators), shell,
-          make_inverse_jacobian(shell.number_of_grid_points()),
-          Scalar<DataVector>{shell.number_of_grid_points(), 1.0}, *identity_map,
+          make_inverse_jacobian(shell.number_of_grid_points(),
+                                {{1.0, 1.0, 1.0}}),
           4),
       Catch::Matchers::ContainsSubstring(
           "ShellAngularModesToKill = 4 of the shell velocity filter exceeds "

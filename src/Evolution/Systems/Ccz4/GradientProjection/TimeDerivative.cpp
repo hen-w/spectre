@@ -5,18 +5,22 @@
 
 #include <array>
 #include <cstddef>
+#include <optional>
 #include <utility>
 #include <vector>
 
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "DataStructures/Variables.hpp"
+#include "Domain/ElementMap.hpp"
+#include "Domain/Structure/Element.hpp"
 #include "Evolution/Systems/Ccz4/FiniteDifference/SoTimeDerivative.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/Chart.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/Filter.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/LocalOperators.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/PointwiseFields.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/PrepareChartFields.hpp"
+#include "Evolution/Systems/Ccz4/GradientProjection/StageGeometry.hpp"
 #include "Evolution/Systems/Ccz4/Tags.hpp"
 #include "Evolution/Systems/Ccz4/TempTags.hpp"
 #include "NumericalAlgorithms/LinearOperators/PartialDerivatives.tpp"
@@ -329,22 +333,21 @@ KernelRates kernel_rates(const KernelInputs& inputs,
   return rates;
 }
 
-void volume_targets(const gsl::not_null<Tags::VelocityTarget::type*> dt_w,
-                    const gsl::not_null<Tags::GradientTarget::type*> dt_q,
-                    const gsl::not_null<Tags::PotentialRateTarget::type*> dt_u,
-                    const tnsr::ii<DataVector, 3>& conformal_metric,
-                    const tnsr::ii<DataVector, 3>& a_tilde,
-                    const PotentialFields& u, const VelocityFields& w,
-                    const Tags::PotentialGradients::type& q,
-                    const VelocityDerivatives& d_w,
-                    const DerivPotentialGradients::type& d_q,
-                    const Scalar<DataVector>& kappa_1,
-                    const Scalar<DataVector>& kappa_2, const double kappa_3,
-                    const Scalar<DataVector>& eta,
-                    const Scalar<DataVector>& k_0, const double f) {
+void volume_targets(
+    const gsl::not_null<Tags::VelocityTarget::type*> dt_w,
+    const gsl::not_null<Tags::GradientTarget::type*> dt_q,
+    const gsl::not_null<Tags::PotentialRateTarget::type*> dt_u,
+    const tnsr::ii<DataVector, 3>& conformal_metric,
+    const tnsr::ii<DataVector, 3>& a_tilde, const PotentialFields& u,
+    const VelocityFields& w, const Tags::PotentialGradients::type& q,
+    const VelocityDerivatives& d_w, const DerivPotentialGradients::type& d_q,
+    const Scalar<DataVector>& kappa_1, const Scalar<DataVector>& kappa_2,
+    const double kappa_3, const Scalar<DataVector>& eta,
+    const Scalar<DataVector>& k_0, const double f,
+    const std::optional<tnsr::I<DataVector, 3>>& mesh_velocity) {
   volume_targets(dt_w, dt_q, dt_u, conformal_metric, a_tilde, u,
                  log_metric_charts(u), w, q, d_w, d_q, kappa_1, kappa_2,
-                 kappa_3, eta, k_0, f);
+                 kappa_3, eta, k_0, f, mesh_velocity);
 }
 
 void volume_targets(
@@ -358,7 +361,8 @@ void volume_targets(
     const DerivPotentialGradients::type& d_q, const Scalar<DataVector>& kappa_1,
     const Scalar<DataVector>& kappa_2, const double kappa_3,
     const Scalar<DataVector>& eta, const Scalar<DataVector>& k_0,
-    const double f) {
+    const double f,
+    const std::optional<tnsr::I<DataVector, 3>>& mesh_velocity) {
   const size_t number_of_points = get(u.lapse).size();
   const KernelRates rates = kernel_rates(
       kernel_inputs(u, charts, w.a, q, d_w.a, d_q), conformal_metric, a_tilde,
@@ -431,7 +435,57 @@ void volume_targets(
     for (size_t a_index = 0; a_index < number_of_potentials; ++a_index) {
       dt_u->get(a_index)[s] = gsl::at(rhs, a_index);
     }
+
+    // The transport by the mesh velocity: U += v^i q_i, W += v^i D_i w and
+    // Q_i += v^j D_j q_i.
+    if (mesh_velocity.has_value()) {
+      for (size_t j = 0; j < 3; ++j) {
+        const double v_j = mesh_velocity->get(j)[s];
+        const VelocityVector d_j_w = velocity_derivatives_at(d_w, j, s);
+        for (size_t a_index = 0; a_index < number_of_velocities; ++a_index) {
+          dt_w->get(a_index)[s] += v_j * gsl::at(d_j_w, a_index);
+        }
+        for (size_t a_index = 0; a_index < number_of_potentials; ++a_index) {
+          dt_u->get(a_index)[s] += v_j * gsl::at(gsl::at(q_s, j), a_index);
+          for (size_t i = 0; i < 3; ++i) {
+            dt_q->get(i, a_index)[s] += v_j * d_q.get(j, i, a_index)[s];
+          }
+        }
+      }
+    }
   }
+}
+
+void ComputeVolumeTargets::apply(
+    const gsl::not_null<typename variables_tag::type*> evolved_variables,
+    const gsl::not_null<typename dt_variables_tag::type*> dt_evolved_variables,
+    const gsl::not_null<typename Tags::RhsTargets::type*> targets,
+    const gsl::not_null<typename Tags::StepChartFields::type*> chart_fields,
+    const gsl::not_null<std::vector<LogMetricChart>*> charts,
+    const gsl::not_null<StageGeometry*> stage_geometry, const Mesh<3>& mesh,
+    const InverseJacobian<DataVector, 3, Frame::ElementLogical,
+                          Frame::Inertial>& inverse_jacobian,
+    const Scalar<DataVector>& kappa_1, const Scalar<DataVector>& kappa_2,
+    const double kappa_3, const Scalar<DataVector>& eta,
+    const Scalar<DataVector>& k_0, const LocalOperators& local_operators,
+    const double top_shell_filter_gain,
+    const domain::CoordinateMapBase<Frame::Grid, Frame::Inertial, 3>&
+        grid_to_inertial_map,
+    const tnsr::I<DataVector, 3, Frame::Grid>& grid_coordinates,
+    const double time, const domain::FunctionsOfTimeMap& functions_of_time,
+    const std::optional<tnsr::I<DataVector, 3>>& mesh_velocity,
+    const InverseJacobian<DataVector, 3, Frame::Grid, Frame::Inertial>&
+        grid_to_inertial_inverse_jacobian,
+    const Scalar<DataVector>& det_inverse_jacobian, const Element<3>& element,
+    const ElementMap<3, Frame::Grid>& element_map) {
+  stage_geometry->update(local_operators, mesh, element.id(), element_map,
+                         grid_to_inertial_map, grid_coordinates, time,
+                         functions_of_time, mesh_velocity,
+                         grid_to_inertial_inverse_jacobian, inverse_jacobian,
+                         det_inverse_jacobian);
+  apply(evolved_variables, dt_evolved_variables, targets, chart_fields, charts,
+        mesh, inverse_jacobian, kappa_1, kappa_2, kappa_3, eta, k_0,
+        local_operators, top_shell_filter_gain, *stage_geometry);
 }
 
 void ComputeVolumeTargets::apply(
@@ -446,7 +500,7 @@ void ComputeVolumeTargets::apply(
     const Scalar<DataVector>& kappa_1, const Scalar<DataVector>& kappa_2,
     const double kappa_3, const Scalar<DataVector>& eta,
     const Scalar<DataVector>& k_0, const LocalOperators& local_operators,
-    const double top_shell_filter_gain) {
+    const double top_shell_filter_gain, const StageGeometry& stage_geometry) {
   if (max(abs(get(k_0))) != 0.0) {
     ERROR(
         "The CCZ4 gradient-projection scheme requires K0 = 0: its potential "
@@ -500,19 +554,25 @@ void ComputeVolumeTargets::apply(
       get<::Tags::deriv<gr::Tags::Shift<DataVector, 3>, tmpl::size_t<3>,
                         Frame::Inertial>>(d_potential_gauge));
 
-  // 3. The filter of the velocities at fixed potentials and gradients.
-  const PotentialFields u{get<Tags::LogConformalMetric>(chart),
-                          conformal_factor, lapse,
-                          get<gr::Tags::Shift<DataVector, 3>>(vars)};
-  filter_velocities(
-      make_not_null(&get<Tags::TransformedATilde>(*chart_fields)),
+  // 3. The filter of the state: the velocities at fixed potentials and
+  // gradients, and on shells also the angular projection of the potentials.
+  filter_state(
+      chart_fields, charts,
+      make_not_null(&get<::Ccz4::Tags::ConformalMetric<DataVector, 3>>(vars)),
+      make_not_null(&get<ConformalFactor>(vars)),
       make_not_null(&get<::Ccz4::Tags::ATilde<DataVector, 3>>(vars)),
       make_not_null(&get<gr::Tags::TraceExtrinsicCurvature<DataVector>>(vars)),
       make_not_null(&get<::Ccz4::Tags::Theta<DataVector>>(vars)),
       make_not_null(&get<::Ccz4::Tags::GammaHat<DataVector, 3>>(vars)),
+      make_not_null(&get<gr::Tags::Lapse<DataVector>>(vars)),
+      make_not_null(&get<gr::Tags::Shift<DataVector, 3>>(vars)),
       make_not_null(&get<::Ccz4::Tags::AuxiliaryShiftB<DataVector, 3>>(vars)),
-      u, *charts, gradients, mesh, local_operators, top_shell_filter_gain,
-      ::Ccz4::fd::System::f);
+      make_not_null(&gradients), mesh, inverse_jacobian,
+      stage_geometry.filter_operators(local_operators), top_shell_filter_gain,
+      ::Ccz4::fd::System::f, stage_geometry.shell_rotation());
+  const PotentialFields u{get<Tags::LogConformalMetric>(chart),
+                          conformal_factor, lapse,
+                          get<gr::Tags::Shift<DataVector, 3>>(vars)};
 
   // 4. The remaining derivatives, of the filtered velocities and of the
   // gradients.
@@ -551,7 +611,8 @@ void ComputeVolumeTargets::apply(
                  make_not_null(&get<Tags::PotentialRateTarget>(*targets)),
                  conformal_metric, a_tilde, u, *charts, w, gradients, d_w,
                  get<DerivPotentialGradients>(d_gradients), kappa_1, kappa_2,
-                 kappa_3, eta, k_0, ::Ccz4::fd::System::f);
+                 kappa_3, eta, k_0, ::Ccz4::fd::System::f,
+                 stage_geometry.mesh_velocity());
 
   // 6. Only FinalizeTimeDerivative writes physical rates.
   dt_evolved_variables->initialize(number_of_points, 0.0);

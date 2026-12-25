@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <optional>
 #include <vector>
 
 #include "DataStructures/DataVector.hpp"
@@ -15,6 +16,7 @@
 #include "Evolution/Systems/Ccz4/GradientProjection/LocalOperators.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/PointwiseFields.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/PrepareChartFields.hpp"
+#include "Evolution/Systems/Ccz4/GradientProjection/StageGeometry.hpp"
 #include "NumericalAlgorithms/Spectral/Mesh.hpp"
 #include "Utilities/Gsl.hpp"
 
@@ -50,9 +52,28 @@ void finalized_chart_rates(
     const InverseJacobian<DataVector, 3, Frame::ElementLogical,
                           Frame::Inertial>& inverse_jacobian,
     const LocalOperators& local_operators, const Scalar<DataVector>& eta,
-    const double f) {
+    const double f, const StageGeometry& stage_geometry) {
   local_operators.check_mesh(mesh);
   const size_t number_of_points = mesh.number_of_grid_points();
+  const std::optional<tnsr::I<DataVector, 3>>& mesh_velocity =
+      stage_geometry.mesh_velocity();
+
+  // The geometric gradient rate g_i = (dt D_i) u, zero on a static mesh, and
+  // the fit targets Q*_i - g_i.
+  Tags::GradientTarget::type geometric_rate{};
+  Tags::GradientTarget::type moving_fit_targets{};
+  if (stage_geometry.is_moving()) {
+    stage_geometry.geometric_gradient_rate(make_not_null(&geometric_rate), q);
+    moving_fit_targets = Tags::GradientTarget::type{number_of_points};
+    for (size_t i = 0; i < 3; ++i) {
+      for (size_t a = 0; a < number_of_potentials; ++a) {
+        moving_fit_targets.get(i, a) =
+            dt_q_target.get(i, a) - geometric_rate.get(i, a);
+      }
+    }
+  }
+  const Tags::GradientTarget::type& fit_targets =
+      stage_geometry.is_moving() ? moving_fit_targets : dt_q_target;
 
   // 1. The least-squares fit of the potential rates, completed from the
   // provisional rates.
@@ -61,16 +82,24 @@ void finalized_chart_rates(
   for (size_t a = 0; a < number_of_potentials; ++a) {
     gsl::at(provisional, a) = &dt_u_target.get(a);
     for (size_t i = 0; i < 3; ++i) {
-      gsl::at(gsl::at(targets, i), a) = &dt_q_target.get(i, a);
+      gsl::at(gsl::at(targets, i), a) = &fit_targets.get(i, a);
     }
   }
   std::array<DataVector, number_of_potentials> fitted{};
-  local_operators.fit_from_provisional(make_not_null(&fitted), targets,
-                                       provisional);
+  stage_geometry.fit_from_provisional(local_operators, make_not_null(&fitted),
+                                      targets, provisional);
   for (size_t a = 0; a < number_of_potentials; ++a) {
     u_rate->get(a) = gsl::at(fitted, a);
   }
+  // The gradient rate D_i r + g_i with the current derivative.
   potential_gradients(fitted_gradient, *u_rate, mesh, inverse_jacobian);
+  if (stage_geometry.is_moving()) {
+    for (size_t i = 0; i < 3; ++i) {
+      for (size_t a = 0; a < number_of_potentials; ++a) {
+        fitted_gradient->get(i, a) += geometric_rate.get(i, a);
+      }
+    }
+  }
 
   // 2. The compatibility correction.
   for (size_t s = 0; s < number_of_points; ++s) {
@@ -82,22 +111,32 @@ void finalized_chart_rates(
     const GradientVector fitted_gradient_s = gradients_at(*fitted_gradient, s);
     const LogMetricChart& chart = charts[s];
     const ShiftGradientTerms shift_terms{chart, q_s};
-    const PotentialVector rhs =
+    // The provisional volume rate U_0 = R + v^i q_i.
+    PotentialVector provisional_rate =
         potential_rhs(chart, shift_terms, u_s, w_s, q_s, f);
+    if (mesh_velocity.has_value()) {
+      for (size_t i = 0; i < 3; ++i) {
+        const double v_i = mesh_velocity->get(i)[s];
+        for (size_t a = 0; a < number_of_potentials; ++a) {
+          gsl::at(provisional_rate, a) += v_i * gsl::at(gsl::at(q_s, i), a);
+        }
+      }
+    }
     GradientVector defect{};
-    PotentialVector rhs_minus_fit{};
+    PotentialVector provisional_minus_fit{};
     for (size_t a = 0; a < number_of_potentials; ++a) {
       for (size_t i = 0; i < 3; ++i) {
         gsl::at(gsl::at(defect, i), a) =
             gsl::at(gsl::at(target_s, i), a) -
             gsl::at(gsl::at(fitted_gradient_s, i), a);
       }
-      gsl::at(rhs_minus_fit, a) = gsl::at(rhs, a) - gsl::at(r_s, a);
+      gsl::at(provisional_minus_fit, a) =
+          gsl::at(provisional_rate, a) - gsl::at(r_s, a);
     }
     const PotentialVector gradient_defect_term =
         potential_rhs(chart, u_s, VelocityVector{}, defect, f);
     const PotentialVector nonlinear_term = potential_rhs_potential_derivative(
-        chart, shift_terms, u_s, w_s, q_s, rhs_minus_fit);
+        chart, shift_terms, u_s, w_s, q_s, provisional_minus_fit);
     PotentialVector correction_input{};
     for (size_t a = 0; a < number_of_potentials; ++a) {
       gsl::at(correction_input, a) =
@@ -109,12 +148,21 @@ void finalized_chart_rates(
     for (size_t a = 0; a < number_of_velocities; ++a) {
       w_rate->get(a)[s] = dt_w_target.get(a)[s] + gsl::at(correction, a);
     }
-    // Replace the volume source -eta b by -eta r_beta / f. The complete
-    // fitted rate includes the mean correction from internal value jumps.
+    // Replace the volume source -eta b by -eta (r_beta - v^k D_k beta) / f,
+    // with the inertial part of the complete fitted shift rate (including the
+    // mean correction from internal value jumps).
     for (size_t i = 0; i < 3; ++i) {
+      double inertial_shift_rate = gsl::at(r_s, PotentialIndex::shift + i);
+      if (mesh_velocity.has_value()) {
+        for (size_t k = 0; k < 3; ++k) {
+          inertial_shift_rate -=
+              mesh_velocity->get(k)[s] *
+              gsl::at(gsl::at(q_s, k), PotentialIndex::shift + i);
+        }
+      }
       w_rate->get(VelocityIndex::b + i)[s] -=
-          get(eta)[s] * (gsl::at(r_s, PotentialIndex::shift + i) / f -
-                        gsl::at(w_s, VelocityIndex::b + i));
+          get(eta)[s] *
+          (inertial_shift_rate / f - gsl::at(w_s, VelocityIndex::b + i));
     }
   }
 }
@@ -141,7 +189,8 @@ void FinalizeTimeDerivative::apply(
     const Tags::GradientTarget::type& dt_q_target, const Mesh<3>& mesh,
     const InverseJacobian<DataVector, 3, Frame::ElementLogical,
                           Frame::Inertial>& inverse_jacobian,
-    const LocalOperators& local_operators, const Scalar<DataVector>& eta) {
+    const LocalOperators& local_operators, const Scalar<DataVector>& eta,
+    const StageGeometry& stage_geometry) {
   const size_t number_of_points = mesh.number_of_grid_points();
   const PotentialFields u{get<Tags::LogConformalMetric>(chart_fields),
                           conformal_factor, lapse, shift};
@@ -154,7 +203,7 @@ void FinalizeTimeDerivative::apply(
                         make_not_null(&fitted_gradient), u, charts, w, q,
                         dt_u_target, dt_w_target, dt_q_target, mesh,
                         inverse_jacobian, local_operators, eta,
-                        ::Ccz4::fd::System::f);
+                        ::Ccz4::fd::System::f, stage_geometry);
 
   // 4. Conversion to the physical rates.
   for (size_t s = 0; s < number_of_points; ++s) {

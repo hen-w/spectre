@@ -23,6 +23,7 @@ set(LIBRARY_SOURCES
   Test_NormalOperator.cpp
   Test_NumericInitialData.cpp
   Test_PrepareChartFields.cpp
+  Test_StageGeometry.cpp
   Test_StepActions.cpp
   Test_TimeDerivative.cpp
   )

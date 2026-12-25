@@ -13,6 +13,7 @@
 #include "Domain/Tags.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/LocalOperators.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/PointwiseFields.hpp"
+#include "Evolution/Systems/Ccz4/GradientProjection/StageGeometry.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/Tags.hpp"
 #include "Evolution/Systems/Ccz4/Tags.hpp"
 #include "PointwiseFunctions/GeneralRelativity/Tags.hpp"
@@ -31,32 +32,38 @@ namespace Ccz4::GradientProjection {
  * convert all rates to the physical fields.
  *
  * \details After all boundary corrections have been lifted, `Tags::RhsTargets`
- * holds the corrected targets \f$w_t^*\f$, \f$q_{i,t}^*\f$ and, in the
- * potential slots, \f$R-S_uu\f$ (the original potential right-hand side with
- * the lifted internal value-jump damping). The chart potentials and velocities
- * are the physical fields with the local \f$H\f$ and \f$a\f$ of
- * `Tags::StepChartFields` (computed by `ComputeVolumeTargets`, as are the
- * charts `Tags::StepCharts`), and \f$q\f$ the stored gradients. Then
+ * holds the corrected targets \f$W^*\f$, \f$Q^*_i\f$ and, in the potential
+ * slots, \f$U^*\f$ (the provisional potential rate \f$U_0=R+v^iq_i\f$ of
+ * `volume_targets` with the lifted value-jump corrections). The chart
+ * potentials and velocities are the physical fields with the local \f$H\f$
+ * and \f$a\f$ of `Tags::StepChartFields` (computed by `ComputeVolumeTargets`,
+ * as are the charts `Tags::StepCharts` and the stage geometry
+ * `Tags::StageGeometry`), and \f$q\f$ the stored gradients. With the mesh
+ * velocity \f$v^i\f$ and the geometric gradient rate
+ * \f$g_i=(\dot D_i)u=-B^j{}_iq_j\f$ of `StageGeometry` (both zero on a static
+ * mesh):
  *
- * 1. \f$r\f$ is the element-local least-squares fit of
- *    `LocalOperators::fit_from_provisional` to the gradient targets
- *    \f$q_{i,t}^*\f$, completed from the provisional rate \f$R-S_uu\f$:
- *    on tensor-product elements by its mass-weighted mean, on
- *    spherical-harmonic shells in the full discrete derivative kernel;
- * 2. \f$u_t=r\f$ and
- *    \f$w_t=w_t^*+P\{\sum_iE_i(q_{i,t}^*-D_ir)+R_u(R-r)\}\f$ with \f$R\f$ the
+ * 1. \f$r\f$ is the element-local least-squares fit
+ *    (`StageGeometry::fit_from_provisional`) of \f$D_ir\f$ to
+ *    \f$Q^*_i-g_i\f$, completed from \f$U^*\f$: on tensor-product elements
+ *    by its mass-weighted mean, on spherical-harmonic shells in the full
+ *    discrete derivative kernel;
+ * 2. \f$u_t=r\f$, \f$\dot q_i=D_ir+g_i\f$ (`fitted_gradient`) and
+ *    \f$w_t=W^*+P\{\sum_iE_i(Q^*_i-\dot q_i)+R_u(U_0-r)\}\f$ with \f$U_0\f$
+ *    the volume value \f$R+v^iq_i\f$ (not the lifted \f$U^*\f$), \f$R\f$ the
  *    original pointwise potential right-hand side and \f$P\f$ of
- *    `apply_rhs_inverse` at the Gamma-driver parameter `Ccz4::fd::System::f`
- *    (both terms make
- *    \f$dR/dt=R_ur+Lw_t+\sum_iE_iD_ir=R_uR+Lw_t^*+\sum_iE_iq_{i,t}^*\f$ hold);
+ *    `apply_rhs_inverse` at the Gamma-driver parameter `Ccz4::fd::System::f`:
+ *    the grid-time rate of the inertial \f$R\f$ along the fitted rates,
+ *    \f$R_ur+Lw_t+\sum_iE_i\dot q_i\f$, then equals
+ *    \f$R_uU_0+LW^*+\sum_iE_iQ^*_i\f$;
  * 3. replace the volume damping \f$-\eta b^i\f$ in the \f$b^i\f$ rate by
- *    \f$-\eta r_\beta^i/f\f$, by adding
- *    \f$-\eta(r_\beta^i/f-b^i)\f$ to that rate only. Here \f$r_\beta\f$ is
- *    the complete fitted shift rate, including its completed kernel
- *    content. This
- *    correction vanishes in the continuum for the non-shifting Gamma driver
- *    \f$\partial_t\beta^i=fb^i\f$. The compatibility identity in step 2 holds
- *    before this damping replacement;
+ *    \f$-\eta(r_\beta^i-v^kq_{\beta,k}{}^i)/f\f$, by adding
+ *    \f$-\eta((r_\beta^i-v^kq_{\beta,k}{}^i)/f-b^i)\f$ to that rate only.
+ *    Here \f$r_\beta\f$ is the complete fitted shift rate, including its
+ *    completed kernel content, and \f$r_\beta-v^kq_{\beta,k}\f$ its inertial
+ *    part. This correction vanishes in the continuum for the non-shifting
+ *    Gamma driver \f$\partial_t\beta^i=fb^i\f$. The compatibility identity
+ *    in step 2 holds before this damping replacement;
  * 4. the physical rates are \f$\tilde\gamma_t=\mathcal T_Hr_H\f$,
  *    \f$\phi_t=r_\phi\f$,
  *    \f$\tilde A_t=\frac12\{\mathcal T_Ha_t+\mathcal S_H[r_H,a]\}\f$,
@@ -64,8 +71,8 @@ namespace Ccz4::GradientProjection {
  *    \f$K,\Theta,\hat\Gamma,b\f$ rates are the corresponding components of
  *    \f$w_t\f$.
  *
- * These finalized physical rates are the only nonzero rates the time stepper
- * uses; the rates of the stored gradients stay zero.
+ * These finalized physical (grid-time) rates are the only nonzero rates the
+ * time stepper uses; the rates of the stored gradients stay zero.
  */
 struct FinalizeTimeDerivative : tt::ConformsTo<db::protocols::Mutator> {
   using return_tags =
@@ -88,7 +95,7 @@ struct FinalizeTimeDerivative : tt::ConformsTo<db::protocols::Mutator> {
       Tags::PotentialRateTarget, Tags::VelocityTarget, Tags::GradientTarget,
       domain::Tags::Mesh<3>,
       domain::Tags::InverseJacobian<3, Frame::ElementLogical, Frame::Inertial>,
-      Tags::LocalOperators, ::Ccz4::Tags::Eta<DataVector>>;
+      Tags::LocalOperators, ::Ccz4::Tags::Eta<DataVector>, Tags::StageGeometry>;
 
   static void apply(
       gsl::not_null<tnsr::ii<DataVector, 3>*> dt_conformal_metric,
@@ -112,10 +119,11 @@ struct FinalizeTimeDerivative : tt::ConformsTo<db::protocols::Mutator> {
       const Tags::GradientTarget::type& dt_q_target, const Mesh<3>& mesh,
       const InverseJacobian<DataVector, 3, Frame::ElementLogical,
                             Frame::Inertial>& inverse_jacobian,
-      const LocalOperators& local_operators, const Scalar<DataVector>& eta);
+      const LocalOperators& local_operators, const Scalar<DataVector>& eta,
+      const StageGeometry& stage_geometry = {});
 
-  /// `apply` with the chart fields and charts computed from the physical
-  /// fields.
+  /// `apply` on a static mesh with the chart fields and charts computed from
+  /// the physical fields.
   static void apply(
       gsl::not_null<tnsr::ii<DataVector, 3>*> dt_conformal_metric,
       gsl::not_null<Scalar<DataVector>*> dt_conformal_factor,
@@ -144,8 +152,10 @@ struct FinalizeTimeDerivative : tt::ConformsTo<db::protocols::Mutator> {
 /*!
  * \brief The finalized chart rates \f$(r, w_t)\f$ of `FinalizeTimeDerivative`
  * for the Gamma-driver parameter \f$f\f$ before the conversion to physical
- * rates, including the fitted shift damping. The input velocity target must
- * already contain the volume source \f$-\eta b\f$.
+ * rates, including the fitted shift damping, and the gradient rate
+ * \f$\dot q_i=D_ir+g_i\f$ (`fitted_gradient`). The input velocity target must
+ * already contain the volume source \f$-\eta b\f$. Without a
+ * `stage_geometry` the mesh is static.
  */
 void finalized_chart_rates(
     gsl::not_null<Tags::PotentialRateTarget::type*> u_rate,
@@ -161,8 +171,7 @@ void finalized_chart_rates(
     const LocalOperators& local_operators, const Scalar<DataVector>& eta,
     double f);
 
-/// `finalized_chart_rates` with the `log_metric_charts` of `u` already
-/// computed.
+/// `finalized_chart_rates` with the charts of `u` and the stage geometry.
 void finalized_chart_rates(
     gsl::not_null<Tags::PotentialRateTarget::type*> u_rate,
     gsl::not_null<Tags::VelocityTarget::type*> w_rate,
@@ -175,5 +184,5 @@ void finalized_chart_rates(
     const InverseJacobian<DataVector, 3, Frame::ElementLogical,
                           Frame::Inertial>& inverse_jacobian,
     const LocalOperators& local_operators, const Scalar<DataVector>& eta,
-    double f);
+    double f, const StageGeometry& stage_geometry = {});
 }  // namespace Ccz4::GradientProjection

@@ -396,6 +396,21 @@ def absolute_normal_matrix_schur_certified(u, normal, f):
     return s.ravel()
 
 
+def absolute_shifted_normal_matrix_schur_certified(
+    u, normal, f, normal_mesh_velocity
+):
+    # |A_n + v_n I| of the grid-time symbol of a moving mesh, by the same
+    # certified ordered-Schur route.
+    a = curved_normal_impl(
+        np.array(u), np.array(normal), f
+    ) + normal_mesh_velocity * np.eye(43)
+    s = schur3_absolute(a)
+    a2 = a @ a
+    residual = np.linalg.norm(s @ s - a2) / max(np.linalg.norm(a2), 1e-300)
+    assert residual < 1.0e-11, residual
+    return s.ravel()
+
+
 def absolute_normal_matrix_schur(u, normal, f):
     return schur3_absolute(
         curved_normal_impl(np.array(u), np.array(normal), f)

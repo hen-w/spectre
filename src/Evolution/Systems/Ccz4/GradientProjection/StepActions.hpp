@@ -42,11 +42,11 @@ using step_actions = tmpl::flatten<tmpl::list<
  * \brief The actions of one right-hand side evaluation and global time step.
  *
  * \details
- * 1. `ComputeVolumeTargets` recomputes \f$q_i=D_iu\f$ from the physical state,
- *    filters the velocities (`filter_velocities`, the end-of-step filter of
- *    the scheme applied just before the right-hand side it feeds), evaluates
- *    the volume targets into `Tags::RhsTargets` and zeroes the time
- *    derivatives.
+ * 1. `ComputeVolumeTargets` updates the stage geometry
+ *    (`Tags::StageGeometry`), recomputes \f$q_i=D_iu\f$ from the physical
+ *    state, filters the state (`filter_state`, the end-of-step filter of the
+ *    scheme applied just before the right-hand side it feeds), evaluates the
+ *    volume targets into `Tags::RhsTargets` and zeroes the time derivatives.
  * 2. `PrepareBoundaryReadouts` projects the boundary readouts of a
  *    `BoundaryConditions::ConstraintRadiationPreserving` face in place and
  *    forms its exterior state from them and the interior trace of step 1.

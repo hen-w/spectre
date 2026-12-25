@@ -29,8 +29,8 @@ gradients, and replaces the volume source -eta b of the b rate by
 conforming meshes of LGL elements) assembles the operator about Minkowski
 space on curved meshes of LGL elements and spherical-harmonic shells from
 the nodal coordinates and inverse Jacobians alone, including the shell
-gradient fit and velocity filter, the split scalar penalties, the
-wedge-shell transfers and the shell-side boundary-correction filter.
+gradient fit and velocity filter, the split scalar penalties and the
+wedge-shell transfers.
 """
 
 import itertools
@@ -611,15 +611,11 @@ class _Sphere:
 
     def structured_projector(self, structure, modes_to_kill):
         """`tensor_projector` in the model's component layouts: "scalar",
-        "vector", "stf" (5 orthonormal STF coordinates), "rank3stf" (q_i of
-        the five STF components, i major), "rank2" (q_i of a vector, i
-        major)."""
+        "vector" and "stf" (5 orthonormal STF coordinates)."""
         rank, encode = {
             "scalar": (0, np.eye(1)),
             "vector": (1, np.eye(3)),
             "stf": (2, _decode_stf().T),
-            "rank2": (2, np.eye(9)),
-            "rank3stf": (3, np.kron(np.eye(3), _decode_stf().T)),
         }[structure]
         identity = np.eye(self.n)
         return (
@@ -828,33 +824,6 @@ class _ShellElement:
             )
             result[:, ids] = (basis @ coefficients).reshape(components, -1)
         return result
-
-
-def _boundary_filter(correction, sphere, modes_to_kill):
-    """The native hard tensor spherical-harmonic filter (W-orthogonal nodal
-    projector) of the 43 w and q corrections on a shell face, blockwise in
-    their tensor structures."""
-    result = correction.copy()
-    blocks = [
-        (range(5), "stf"),
-        ([5], "scalar"),
-        ([6], "scalar"),
-        (range(7, 10), "vector"),
-        (range(10, 13), "vector"),
-        ([13 + 10 * i + a for i in range(3) for a in range(5)], "rank3stf"),
-        ([13 + 10 * i + 5 for i in range(3)], "vector"),
-        ([13 + 10 * i + 6 for i in range(3)], "vector"),
-        ([13 + 10 * i + 7 + j for i in range(3) for j in range(3)], "rank2"),
-    ]
-    covered = sorted(c for ids, _ in blocks for c in ids)
-    assert covered == list(range(43))
-    for ids, structure in blocks:
-        ids = list(ids)
-        projector = sphere.structured_projector(structure, modes_to_kill)
-        result[ids] = (projector @ correction[ids].ravel()).reshape(
-            len(ids), -1
-        )
-    return result
 
 
 def _penalty_projectors(c, b, d, e, normal, f):
@@ -1075,7 +1044,6 @@ def _connect(elements):
             ]
         assert np.all(counts > 0)
         face["kind"] = "nonconforming"
-        face["filtered"] = True
         face["max_contributors"] = int(counts.max())
         face["sources"] = [
             (
@@ -1098,7 +1066,6 @@ def linearized_rates_on_general_mesh(
     external_factor,
     penalties,
     shell_angular_modes_to_kill,
-    shell_boundary_modes_to_kill,
     require_multiple_contributors=0.0,
 ):
     """The operator applied to `state` about Minkowski space with analytic
@@ -1116,9 +1083,10 @@ def linearized_rates_on_general_mesh(
     stationary gradient and the stationary GammaHat-b modes. On shells the
     velocity filter at unit gain (the volume-mass projector of the
     potential rates and GammaHat-b onto the retained angular space of
-    `shell_angular_modes_to_kill` removed bands) acts on the state first. A
-    nonnegative `shell_boundary_modes_to_kill` filters the w and q
-    corrections received by shells from wedges before the lift."""
+    `shell_angular_modes_to_kill` removed bands) and the same angular
+    projection of the potentials act on the state first: the velocities are
+    recovered from the filtered rates with the gradients of the projected
+    potentials."""
     layout = np.asarray(layout).reshape(-1, 4)
     data = np.asarray(geometry).reshape(-1, 12)
     elements = []
@@ -1148,11 +1116,6 @@ def linearized_rates_on_general_mesh(
     recover = np.linalg.inv(np.vstack([d, gauge]))
     rhs_inverse = recover[:, :10]
     shell_angular_modes_to_kill = int(round(shell_angular_modes_to_kill))
-    boundary_modes_to_kill = (
-        int(round(shell_boundary_modes_to_kill))
-        if shell_boundary_modes_to_kill >= 0.0
-        else None
-    )
 
     fields = np.asarray(state).reshape(23, -1)
     w = [
@@ -1167,8 +1130,7 @@ def linearized_rates_on_general_mesh(
     for k, element in enumerate(elements):
         if not element.shell:
             continue
-        gradient_rates = sum(e[i] @ q[k][i] for i in range(3))
-        rates = d @ w[k] + gradient_rates
+        rates = d @ w[k] + sum(e[i] @ q[k][i] for i in range(3))
         filtered = np.vstack(
             [
                 element.group_filter(
@@ -1188,7 +1150,24 @@ def linearized_rates_on_general_mesh(
                 ),
             ]
         )
-        filtered[:10] -= gradient_rates
+        u[k] = np.vstack(
+            [
+                element.group_filter(
+                    u[k][:5], "stf", shell_angular_modes_to_kill
+                ),
+                element.group_filter(
+                    u[k][5:6], "scalar", shell_angular_modes_to_kill
+                ),
+                element.group_filter(
+                    u[k][6:7], "scalar", shell_angular_modes_to_kill
+                ),
+                element.group_filter(
+                    u[k][7:10], "vector", shell_angular_modes_to_kill
+                ),
+            ]
+        )
+        q[k] = [u[k] @ element.derivatives[i].T for i in range(3)]
+        filtered[:10] -= sum(e[i] @ q[k][i] for i in range(3))
         w[k] = recover @ filtered
     y = [np.concatenate([w[k], *q[k]]) for k in range(len(elements))]
     source = _source(kappa, eta)
@@ -1239,10 +1218,6 @@ def linearized_rates_on_general_mesh(
                     + sigma_g * gamma_hat_minus_b
                 )
             correction[:, point] = 0.5 * (a + dissipation) @ jump[:, point]
-        if face.get("filtered", False) and boundary_modes_to_kill is not None:
-            correction = _boundary_filter(
-                correction, elements[k].sphere, boundary_modes_to_kill
-            )
         targets[k][:, ids] += face["lift"] * correction
         if internal:
             provisional[k][:, ids] += (
@@ -1294,5 +1269,4 @@ def linearized_rates_on_mesh(
         external_factor,
         [scalar_penalty] * 3,
         0.0,
-        -1.0,
     )

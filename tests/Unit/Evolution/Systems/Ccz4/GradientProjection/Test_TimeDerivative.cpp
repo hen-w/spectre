@@ -631,6 +631,86 @@ void test_precomputed_charts(const gsl::not_null<std::mt19937*> gen) {
   CHECK(from_charts.dt_q == expected.dt_q);
   CHECK(from_charts.dt_u == expected.dt_u);
 }
+
+// With a mesh velocity v the volume targets are the static ones plus the
+// transport once in the chart variables: U += v^i q_i, W += v^i D_i w and
+// Q_i += v^j D_j q_i, where D_j q_i is the raw (non-symmetric) derivative with
+// the transport index first. Both overloads, and a zero velocity is bitwise
+// the static result.
+void test_mesh_velocity_transport(const gsl::not_null<std::mt19937*> gen) {
+  PointData point = random_point(gen, 0.4, 0.3, 0.3);
+  point.d_q.get(0, 1, 3)[0] = point.d_q.get(1, 0, 3)[0] + 0.5;
+  const double f = 0.75;
+  const Gauge gauge{};
+  const Targets fixed = targets(point, f, gauge);
+  const std::array<double, 3> v{{0.37, -0.81, 0.24}};
+  tnsr::I<DataVector, 3> velocity{1_st};
+  for (size_t i = 0; i < 3; ++i) {
+    velocity.get(i) = gsl::at(v, i);
+  }
+  // The raw derivatives of the gradients are not symmetric in (j, i).
+  CHECK(std::abs(point.d_q.get(0, 1, 3)[0] - point.d_q.get(1, 0, 3)[0]) >
+        1.0e-3);
+  const std::vector<gp::LogMetricChart> charts =
+      gp::log_metric_charts(point.chart.potentials());
+  for (const bool precomputed : {false, true}) {
+    CAPTURE(precomputed);
+    for (const bool zero_velocity : {false, true}) {
+      CAPTURE(zero_velocity);
+      tnsr::I<DataVector, 3> used_velocity = velocity;
+      if (zero_velocity) {
+        for (auto& component : used_velocity) {
+          component = 0.0;
+        }
+      }
+      Targets moving{};
+      if (precomputed) {
+        gp::volume_targets(
+            make_not_null(&moving.dt_w), make_not_null(&moving.dt_q),
+            make_not_null(&moving.dt_u), point.chart.conformal_metric,
+            point.chart.a_tilde, point.chart.potentials(), charts,
+            point.chart.velocities(), point.q, point.d_w(), point.d_q,
+            gauge.kappa_1, gauge.kappa_2, gauge.kappa_3, gauge.eta, gauge.k_0,
+            f, used_velocity);
+      } else {
+        gp::volume_targets(
+            make_not_null(&moving.dt_w), make_not_null(&moving.dt_q),
+            make_not_null(&moving.dt_u), point.chart.conformal_metric,
+            point.chart.a_tilde, point.chart.potentials(),
+            point.chart.velocities(), point.q, point.d_w(), point.d_q,
+            gauge.kappa_1, gauge.kappa_2, gauge.kappa_3, gauge.eta, gauge.k_0,
+            f, used_velocity);
+      }
+      if (zero_velocity) {
+        CHECK(moving.dt_w == fixed.dt_w);
+        CHECK(moving.dt_q == fixed.dt_q);
+        CHECK(moving.dt_u == fixed.dt_u);
+        continue;
+      }
+      for (size_t a = 0; a < gp::number_of_potentials; ++a) {
+        double expected = fixed.dt_u.get(a)[0];
+        for (size_t i = 0; i < 3; ++i) {
+          expected += gsl::at(v, i) * point.q.get(i, a)[0];
+        }
+        CHECK(moving.dt_u.get(a)[0] == approx(expected));
+        for (size_t i = 0; i < 3; ++i) {
+          double expected_q = fixed.dt_q.get(i, a)[0];
+          for (size_t j = 0; j < 3; ++j) {
+            expected_q += gsl::at(v, j) * point.d_q.get(j, i, a)[0];
+          }
+          CHECK(moving.dt_q.get(i, a)[0] == approx(expected_q));
+        }
+      }
+      for (size_t c = 0; c < gp::number_of_velocities; ++c) {
+        double expected = fixed.dt_w.get(c)[0];
+        for (size_t i = 0; i < 3; ++i) {
+          expected += gsl::at(v, i) * point.d_w_component(i, c);
+        }
+        CHECK(moving.dt_w.get(c)[0] == approx(expected));
+      }
+    }
+  }
+}
 }  // namespace
 
 // [[TimeOut, 30]]
@@ -643,6 +723,7 @@ SPECTRE_TEST_CASE(
   test_kernel_inputs(make_not_null(&gen));
   test_variable_phi_inputs();
   test_precomputed_charts(make_not_null(&gen));
+  test_mesh_velocity_transport(make_not_null(&gen));
   for (const double f : {1.0, 0.5, 1.25}) {
     CAPTURE(f);
     test_principal_part(make_not_null(&gen), f);

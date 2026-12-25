@@ -12,12 +12,14 @@
 #include <limits>
 #include <random>
 #include <set>
+#include <string>
 #include <vector>
 
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "Evolution/Systems/Ccz4/FiniteDifference/Characteristics.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/Chart.hpp"
+#include "Evolution/Systems/Ccz4/GradientProjection/FamilyDissipationReference.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/NormalOperator.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/TestHelpers.hpp"
 #include "Framework/Pypp.hpp"
@@ -1305,6 +1307,683 @@ void test_upwind_and_penalties(const std::vector<Case>& all_cases,
   }
 }
 
+// The dissipation of apply_upwind_and_penalties at the normal mesh
+// velocity v_n, assembled as a dense matrix.
+Square assemble_dissipation(const gp::NormalCharacteristics& characteristics,
+                            const gp::LogMetricChart& chart,
+                            const gp::PotentialVector& u,
+                            const std::array<double, 3>& normal, const double f,
+                            const double upwind, const double sigma_p,
+                            const double sigma_t, const double sigma_g,
+                            const double v_n) {
+  return assemble([&](const auto result_w, const auto result_q, const auto& w,
+                      const auto& q) {
+    characteristics.apply_upwind_and_penalties(
+        result_w, result_q, normal, w, q,
+        gp::normal_flux(chart, u, normal, w, q, f), upwind, sigma_p, sigma_t,
+        sigma_g, v_n);
+  });
+}
+
+// The grid-time weights (|lambda_k + v_n| upwind + sigma_p on the
+// propagating, |v_n| upwind + sigma_g on the kernel and |v_n| upwind +
+// sigma_t on the tangential amplitudes) applied through the public full
+// transforms, which resolve every eigenvector (valid away from coalescing
+// speeds and zero speeds).
+std::array<double, n43> composed_relative_path(
+    const gp::NormalCharacteristics& characteristics,
+    const std::array<double, 3>& normal, const gp::VelocityVector& jump_w,
+    const gp::GradientVector& jump_q, const double upwind, const double sigma_p,
+    const double sigma_t, const double sigma_g, const double v_n) {
+  gp::NormalSubspaceVector fields{};
+  gp::GradientVector tangential{};
+  characteristics.full_characteristic_fields(make_not_null(&fields),
+                                             make_not_null(&tangential), normal,
+                                             jump_w, jump_q);
+  for (size_t k = 0; k < gp::number_of_normal_components; ++k) {
+    gsl::at(fields, k) *=
+        gp::NormalCharacteristics::is_kernel_field(k)
+            ? upwind * std::abs(v_n) + sigma_g
+            : upwind * std::abs(gsl::at(characteristics.speeds(), k) + v_n) +
+                  sigma_p;
+  }
+  for (size_t i = 0; i < 3; ++i) {
+    for (size_t a = 0; a < gp::number_of_potentials; ++a) {
+      gsl::at(gsl::at(tangential, i), a) *= upwind * std::abs(v_n) + sigma_t;
+    }
+  }
+  gp::VelocityVector w{};
+  gp::GradientVector q{};
+  characteristics.full_fields_from_characteristic_fields(
+      make_not_null(&w), make_not_null(&q), normal, fields, tangential);
+  return flatten_target(w, q);
+}
+
+// The relative dissipation D |A_n + v_n I| + sigma_p P_p + sigma_t P_t +
+// sigma_g P_g of a moving mesh on the admissible states:
+// - against the eigenvector-resolved composition of the public full
+//   transforms with the shifted weights (both signs of v_n, a propagating
+//   speed exactly at zero relative speed, and just across it), for external
+//   (zero), production internal (0, 1, 0) and general penalties;
+// - the external (zero-penalty) dissipation against the independent ordered
+//   Schur |A_n + v_n I| for the zero, upwind and doubled factors;
+// - continuity of the moving evaluation into the static sign shortcut.
+void test_moving_upwind_and_penalties(const std::vector<Case>& all_cases,
+                                      const double f,
+                                      const gsl::not_null<std::mt19937*> gen) {
+  std::normal_distribution<double> dist(0.0, 1.0);
+  constexpr size_t n23 = gp::number_of_normal_components;
+  size_t case_index = 0;
+  for (const auto& [state, normal] : all_cases) {
+    CAPTURE(normal);
+    CAPTURE(state.u);
+    const gp::LogMetricChart chart{
+        gp::stf_decode(&state.u[gp::PotentialIndex::log_metric])};
+    const gp::NormalCharacteristics characteristics{chart, state.u, normal, f};
+    const double condition = transform_condition(characteristics);
+    double largest_speed = 0.0;
+    double smallest_speed = std::numeric_limits<double>::infinity();
+    for (size_t k = 0; k < n23; ++k) {
+      const double speed = std::abs(gsl::at(characteristics.speeds(), k));
+      largest_speed = std::max(largest_speed, speed);
+      if (not gp::NormalCharacteristics::is_kernel_field(k)) {
+        smallest_speed = std::min(smallest_speed, speed);
+      }
+    }
+    const double oracle_condition =
+        std::max(condition, 10.0 * largest_speed / smallest_speed);
+    CAPTURE(oracle_condition);
+    gp::VelocityVector jump_w{};
+    gp::GradientVector jump_q{};
+    for (auto& component : jump_w) {
+      component = dist(*gen);
+    }
+    for (size_t i = 0; i < 3; ++i) {
+      for (size_t a = 0; a < gp::number_of_potentials; ++a) {
+        gsl::at(gsl::at(jump_q, i), a) = dist(*gen);
+      }
+    }
+    const auto jump_flat = flatten_target(jump_w, jump_q);
+    double scale = 1.0;
+    for (const double value : jump_flat) {
+      scale = std::max(scale, std::abs(value));
+    }
+    const auto flux =
+        gp::normal_flux(chart, state.u, normal, jump_w, jump_q, f);
+    const auto apply = [&](const double upwind, const double sigma_p,
+                           const double sigma_t, const double sigma_g,
+                           const double v_n) {
+      gp::VelocityVector w{};
+      gp::GradientVector q{};
+      characteristics.apply_upwind_and_penalties(
+          make_not_null(&w), make_not_null(&q), normal, jump_w, jump_q, flux,
+          upwind, sigma_p, sigma_t, sigma_g, v_n);
+      return flatten_target(w, q);
+    };
+    // The vector light speed exactly at zero relative speed, and across it.
+    const double crossing = -gsl::at(characteristics.speeds(), 4);
+    for (const double v_n :
+         {0.31, -0.47, 1.7, crossing, crossing * (1.0 + 1.0e-9),
+          crossing * (1.0 - 1.0e-9)}) {
+      CAPTURE(v_n);
+      for (const auto& [sigma_p, sigma_t, sigma_g] :
+           std::array<std::array<double, 3>, 3>{
+               {{{0.0, 0.0, 0.0}}, {{0.0, 1.0, 0.0}}, {{0.8, 0.3, 0.1}}}}) {
+        CAPTURE(sigma_p);
+        CAPTURE(sigma_t);
+        CAPTURE(sigma_g);
+        const auto actual = apply(1.0, sigma_p, sigma_t, sigma_g, v_n);
+        const auto expected =
+            composed_relative_path(characteristics, normal, jump_w, jump_q, 1.0,
+                                   sigma_p, sigma_t, sigma_g, v_n);
+        for (size_t row = 0; row < n43; ++row) {
+          CHECK(std::abs(gsl::at(actual, row) - gsl::at(expected, row)) <
+                1.0e-10 * oracle_condition *
+                    (largest_speed + std::abs(v_n) + 1.0) * scale);
+        }
+      }
+    }
+    // The moving evaluation is continuous into the static sign route.
+    for (const auto& [sigma, sigma_g] :
+         std::array<std::array<double, 2>, 2>{{{{0.0, 0.0}}, {{0.5, 2.0}}}}) {
+      const auto shortcut = apply(1.0, sigma, sigma, sigma_g, 0.0);
+      for (const double v_n : {1.0e-13, -1.0e-13}) {
+        const auto moving = apply(1.0, sigma, sigma, sigma_g, v_n);
+        for (size_t row = 0; row < n43; ++row) {
+          CHECK(std::abs(gsl::at(moving, row) - gsl::at(shortcut, row)) <
+                1.0e-11 * condition * (largest_speed + 1.0) * scale);
+        }
+      }
+    }
+    // The external dissipation against the ordered Schur reference (a
+    // subset of the states, to bound the run time).
+    if (case_index++ % 4 == 0) {
+      for (const double v_n : {0.31, -0.47}) {
+        CAPTURE(v_n);
+        const Square reference = to_square(pypp::call<DataVector>(
+            module, "absolute_shifted_normal_matrix_schur_certified",
+            to_data_vector(state.u), to_data_vector(normal), f, v_n));
+        for (const double upwind : {0.0, 1.0, 2.0}) {
+          CAPTURE(upwind);
+          const Square actual =
+              assemble_dissipation(characteristics, chart, state.u, normal, f,
+                                   upwind, 0.0, 0.0, 0.0, v_n);
+          if (upwind == 0.0) {
+            CHECK(max_abs(actual) == 0.0);
+            continue;
+          }
+          CHECK(max_abs_difference(actual, Square(reference.size(), 0.0)) >
+                0.0);
+          Square scaled_reference = reference;
+          for (double& value : scaled_reference) {
+            value *= upwind;
+          }
+          CHECK(max_abs_difference(actual, scaled_reference) <
+                1.0e-11 * condition * upwind * max_abs(reference));
+        }
+      }
+    }
+  }
+}
+
+// Coalescing characteristic speeds under mesh motion: a Theta (light) or
+// 1+log speed equal to a longitudinal shift speed, with zero physical shift
+// (both pairs collide) and with nonzero shift, at the Gamma-driver parameter
+// f, exactly and nearby, for a unit and a rescaled normal. With nonzero
+// normal mesh velocities (none at a double zero relative speed):
+// - the external dissipation for the zero, upwind and doubled factors is
+//   finite and equals the factor times the ordered Schur |A_n + v_n I|;
+// - the production internal penalties (0, 1, 0) are finite and continuous
+//   across the collision (the coalescing modes have equal weights).
+// A static zero speed (shift advection equal to the light speed) at nonzero
+// v_n is a coalescence of a propagating speed with the stationary relative
+// speed v_n: the external dissipation is finite and equals the Schur
+// reference. An exact coincidence of the coupled speeds at zero relative
+// speed (where the symbol is not diagonalizable) is evaluated by the ordinary
+// branches, without any diagnosis, to finite values.
+void test_moving_collisions(const double f) {
+  const std::array<double, 3> oblique{{0.3, -0.5, 0.8}};
+  for (const double v : {0.0, 0.18, -0.18}) {
+    CAPTURE(v);
+    const bool flat = v == 0.0;
+    gp::PotentialVector u{};
+    const double phi = flat ? 1.0 : 0.9;
+    if (not flat) {
+      const std::array<double, 5> h{{0.1, -0.2, 0.05, 0.15, -0.1}};
+      for (size_t a = 0; a < 5; ++a) {
+        gsl::at(u, gp::PotentialIndex::log_metric + a) = gsl::at(h, a);
+      }
+    }
+    u[gp::PotentialIndex::conformal_factor] = phi;
+    const gp::LogMetricChart chart{
+        gp::stf_decode(&u[gp::PotentialIndex::log_metric])};
+    const double collision_speed =
+        std::sqrt(0.25 * square(v) + 4.0 * f / 3.0) - 0.5 * std::abs(v);
+    for (const double normal_scale : {1.0, 2.5}) {
+      CAPTURE(normal_scale);
+      std::array<double, 3> normal =
+          flat ? std::array<double, 3>{{1.0, 0.0, 0.0}} : oblique;
+      double norm_squared = 0.0;
+      for (size_t i = 0; i < 3; ++i) {
+        for (size_t j = 0; j < 3; ++j) {
+          norm_squared += gsl::at(normal, i) * chart.inverse_metric()(i, j) *
+                          gsl::at(normal, j);
+        }
+      }
+      u[gp::PotentialIndex::shift] = v * std::sqrt(norm_squared) / normal[0];
+      for (double& component : normal) {
+        component *= normal_scale;
+      }
+      for (const double delta : {1.0e-4, -1.0e-6, 1.0e-8, 0.0}) {
+        CAPTURE(delta);
+        const double speed_over_phi = collision_speed * (1.0 + delta) / phi;
+        for (const double lapse :
+             {speed_over_phi, 0.5 * square(speed_over_phi)}) {
+          CAPTURE(lapse);
+          u[gp::PotentialIndex::lapse] = lapse;
+          const gp::NormalCharacteristics characteristics{chart, u, normal, f};
+          double largest_speed = 0.0;
+          for (const double speed : characteristics.speeds()) {
+            largest_speed = std::max(largest_speed, std::abs(speed));
+          }
+          for (const double v_n : {0.3 * normal_scale, -0.25 * normal_scale}) {
+            CAPTURE(v_n);
+            const Square reference = to_square(pypp::call<DataVector>(
+                module, "absolute_shifted_normal_matrix_schur_certified",
+                to_data_vector(u), to_data_vector(normal), f, v_n));
+            for (const double upwind : {0.0, 1.0, 2.0}) {
+              CAPTURE(upwind);
+              const Square actual =
+                  assemble_dissipation(characteristics, chart, u, normal, f,
+                                       upwind, 0.0, 0.0, 0.0, v_n);
+              for (const double value : actual) {
+                CHECK(std::isfinite(value));
+              }
+              Square scaled_reference = reference;
+              for (double& value : scaled_reference) {
+                value *= upwind;
+              }
+              CHECK(max_abs_difference(actual, scaled_reference) <=
+                    5.0e-12 * upwind * max_abs(reference));
+            }
+            // Internal penalties: finite at the collision and continuous.
+            if (delta == 0.0) {
+              const Square at_collision =
+                  assemble_dissipation(characteristics, chart, u, normal, f,
+                                       1.0, 0.0, 1.0, 0.0, v_n);
+              for (const double value : at_collision) {
+                CHECK(std::isfinite(value));
+              }
+              for (const double offset : {1.0e-9, -1.0e-9}) {
+                gp::PotentialVector nearby = u;
+                nearby[gp::PotentialIndex::lapse] *= 1.0 + offset;
+                const gp::NormalCharacteristics nearby_characteristics{
+                    chart, nearby, normal, f};
+                const Square near_collision =
+                    assemble_dissipation(nearby_characteristics, chart, nearby,
+                                         normal, f, 1.0, 0.0, 1.0, 0.0, v_n);
+                CHECK(max_abs_difference(at_collision, near_collision) <
+                      1.0e-6 * (largest_speed + 1.0) *
+                          std::max(1.0, max_abs(at_collision)));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  // A static zero light speed at nonzero normal mesh velocity.
+  {
+    const gp::LogMetricChart flat{gp::Matrix3{}};
+    const std::array<double, 3> normal{{1.0, 0.0, 0.0}};
+    for (const double relative_offset : {0.0, 1.0e-12, -1.0e-12}) {
+      CAPTURE(relative_offset);
+      gp::PotentialVector u{};
+      u[gp::PotentialIndex::lapse] = 0.5;
+      u[gp::PotentialIndex::conformal_factor] = 1.0;
+      u[gp::PotentialIndex::shift] = 0.5 * (1.0 + relative_offset);
+      const gp::NormalCharacteristics characteristics{flat, u, normal, f};
+      for (const double v_n : {0.3, -0.2}) {
+        CAPTURE(v_n);
+        const Square actual = assemble_dissipation(
+            characteristics, flat, u, normal, f, 1.0, 0.0, 0.0, 0.0, v_n);
+        const Square reference = to_square(pypp::call<DataVector>(
+            module, "absolute_shifted_normal_matrix_schur_certified",
+            to_data_vector(u), to_data_vector(normal), f, v_n));
+        CHECK(max_abs_difference(actual, reference) <=
+              5.0e-12 * max_abs(reference));
+      }
+    }
+  }
+  // A Theta speed coinciding with a longitudinal shift speed (a
+  // non-diagonalizable symbol, see test_complete_repeated_eigenspaces) at
+  // exactly zero relative speed: the ordinary branches are evaluated without
+  // any diagnosis of the coincidence.
+  {
+    const gp::LogMetricChart flat{gp::Matrix3{}};
+    const std::array<double, 3> normal{{1.0, 0.0, 0.0}};
+    gp::PotentialVector u{};
+    u[gp::PotentialIndex::conformal_factor] = 1.0;
+    u[gp::PotentialIndex::lapse] = std::sqrt(4.0 * f / 3.0);
+    const gp::NormalCharacteristics characteristics{flat, u, normal, f};
+    for (const auto& [sigma_p, sigma_t, sigma_g] :
+         std::array<std::array<double, 3>, 2>{
+             {{{0.0, 0.0, 0.0}}, {{0.0, 1.0, 0.0}}}}) {
+      const Square actual = assemble_dissipation(
+          characteristics, flat, u, normal, f, 1.0, sigma_p, sigma_t, sigma_g,
+          -std::sqrt(4.0 * f / 3.0));
+      for (const double value : actual) {
+        CHECK(std::isfinite(value));
+      }
+    }
+  }
+}
+
+namespace dense = helpers::dense;
+
+dense::Matrix to_dense(const Square& a) {
+  dense::Matrix result(n43, n43);
+  for (size_t row = 0; row < n43; ++row) {
+    for (size_t column = 0; column < n43; ++column) {
+      result(row, column) = a[row * n43 + column];
+    }
+  }
+  return result;
+}
+
+// Symbols with repeated and zero speeds at f = 1 (Ccz4::fd::System::f), flat
+// conformal metric: the distinct speeds (including zero), known
+// analytically, their multiplicities in the 43x43 normal matrix, and normal
+// mesh velocities of both signs, zero, and at relative-speed crossings.
+struct RepeatedSpeedCase {
+  std::string name;
+  gp::PotentialVector u;
+  std::array<double, 3> normal;
+  std::vector<double> speeds;
+  std::vector<double> multiplicities;
+  std::vector<double> mesh_velocities;
+  // Whether a propagating speed is exactly zero (it coincides with the
+  // twenty stationary and three GammaHat-b modes).
+  bool zero_propagating_speed;
+};
+
+std::vector<RepeatedSpeedCase> repeated_speed_cases() {
+  const auto state = [](const double lapse, const double shift_x) {
+    gp::PotentialVector u{};
+    u[gp::PotentialIndex::conformal_factor] = 1.0;
+    u[gp::PotentialIndex::lapse] = lapse;
+    u[gp::PotentialIndex::shift] = shift_x;
+    return u;
+  };
+  const double r2 = std::sqrt(2.0);
+  const double r43 = std::sqrt(4.0 / 3.0);
+  const double transverse = std::sqrt(1.25);
+  const double longitudinal = std::sqrt(19.0 / 12.0);
+  const std::array<double, 3> oblique{{0.36, -0.48, 0.8}};
+  std::vector<RepeatedSpeedCase> result{};
+  // Minkowski: light, Theta and transverse shift at +-1, eight each.
+  for (const auto& normal : {std::array<double, 3>{{1.0, 0.0, 0.0}}, oblique}) {
+    result.push_back({"Minkowski",
+                      state(1.0, 0.0),
+                      normal,
+                      {0.0, 1.0, -1.0, r2, -r2, r43, -r43},
+                      {23.0, 8.0, 8.0, 1.0, 1.0, 1.0, 1.0},
+                      {0.3, -0.3, 0.0, -1.0, 1.0},
+                      false});
+  }
+  // Lapse 1/2, shift (1, 0, 0): the 1+log speed v - phi sqrt(2 alpha) is
+  // zero, so the zero speed has multiplicity 24; light and Theta speeds are
+  // 1/2 and 3/2 (six each). Along -x the speeds are reversed.
+  for (const double sign : {1.0, -1.0}) {
+    std::vector<double> speeds{0.0,
+                               0.5,
+                               1.5,
+                               2.0,
+                               0.5 + transverse,
+                               0.5 - transverse,
+                               0.5 + longitudinal,
+                               0.5 - longitudinal};
+    for (double& speed : speeds) {
+      speed *= sign;
+    }
+    result.push_back({"Zero lapse speed",
+                      state(0.5, 1.0),
+                      {{sign, 0.0, 0.0}},
+                      speeds,
+                      {24.0, 6.0, 6.0, 1.0, 2.0, 2.0, 1.0, 1.0},
+                      {0.3, -0.3, 0.0, -0.5 * sign, -1.5 * sign},
+                      true});
+  }
+  // Lapse 2: light, Theta and 1+log speeds at +-2 (seven each), with a
+  // non-unit covector (all speeds scale by its norm 2.5).
+  {
+    const double scale = 2.5;
+    std::vector<double> speeds{0.0, 2.0, -2.0, 1.0, -1.0, r43, -r43};
+    for (double& speed : speeds) {
+      speed *= scale;
+    }
+    result.push_back(
+        {"Lapse 2",
+         state(2.0, 0.0),
+         {{scale * oblique[0], scale * oblique[1], scale * oblique[2]}},
+         speeds,
+         {23.0, 7.0, 7.0, 2.0, 2.0, 1.0, 1.0},
+         {0.3 * scale, -0.3 * scale, 0.0, -2.0 * scale, 2.0 * scale},
+         false});
+  }
+  return result;
+}
+
+// Complete repeated eigenspaces and propagating speeds of zero inertial or
+// zero relative speed. For each symbol of repeated_speed_cases, against the
+// independently assembled normal matrix of the Python reference:
+// - the square-free product over the distinct speeds annihilates A_n and the
+//   reduced symbol M (both are diagonalizable), and the Lagrange projectors
+//   on the distinct speeds have the expected ranks, sum to the identity and
+//   satisfy A P_j = mu_j P_j;
+// - the analytic speeds of the characteristic decomposition are these
+//   speeds, with an exactly zero propagating speed where expected;
+// - for every normal mesh velocity, upwind factor 0, 1, 2 and penalties
+//   (external zero, production internal (0, 1, 0), unequal with sigma_g =
+//   sigma_p or not, and equal), the dense action of
+//   apply_upwind_and_penalties on all 43 unit jumps equals the family
+//   reference D |A_n + v_n I| + sigma_p P_p + sigma_t P_t + sigma_g P_g of
+//   the Lagrange projectors;
+// - on the natural modes: an eigenvector of nonzero speed mu receives
+//   D |mu + v_n| + sigma_p, a stationary mode J(-M^# B t) + (0, t) (checked
+//   to be a zero-speed eigenvector of A_n) receives D |v_n| + sigma_t, and a
+//   propagating mode of zero speed (checked to be a zero-speed eigenvector
+//   without GammaHat-b content, and to exist only where expected) keeps the
+//   propagating weight D |v_n| + sigma_p.
+// For contrast, where a Theta speed equals a longitudinal shift speed the
+// symbol is not diagonalizable: the square-free product does not annihilate
+// it.
+void test_complete_repeated_eigenspaces(
+    const gsl::not_null<std::mt19937*> gen) {
+  const double f = 1.0;
+  std::normal_distribution<double> dist(0.0, 1.0);
+  const auto random_vector = [&dist, &gen](const size_t size) {
+    blaze::DynamicVector<double> result(size);
+    for (size_t i = 0; i < size; ++i) {
+      result[i] = dist(*gen);
+    }
+    return result;
+  };
+  const auto max_abs_vector = [](const blaze::DynamicVector<double>& v) {
+    double result = 0.0;
+    for (size_t i = 0; i < v.size(); ++i) {
+      result = std::max(result, std::abs(v[i]));
+    }
+    return result;
+  };
+  for (const auto& test_case : repeated_speed_cases()) {
+    CAPTURE(test_case.name);
+    CAPTURE(test_case.normal);
+    const auto& u = test_case.u;
+    const auto& normal = test_case.normal;
+    const gp::LogMetricChart chart{
+        gp::stf_decode(&u[gp::PotentialIndex::log_metric])};
+    const gp::NormalCharacteristics characteristics{chart, u, normal, f};
+    const dense::Matrix a = dense::normal_matrix(u, normal, f);
+    const double a_scale = std::max(1.0, dense::max_abs(a));
+
+    // The GammaHat-b projector of the individual transform (defined at these
+    // states, where no Theta or lapse speed equals a longitudinal shift
+    // speed).
+    dense::Matrix kernel_projector(n43, n43, 0.0);
+    for (size_t column = 0; column < gp::number_of_velocities; ++column) {
+      const auto image =
+          kernel_projection(characteristics, normal, unit_w(column));
+      for (size_t row = 0; row < n43; ++row) {
+        kernel_projector(row, column) = gsl::at(image, row);
+      }
+    }
+    const dense::FamilyReference reference{a, normal, test_case.speeds,
+                                           kernel_projector};
+    const auto& family = reference.family();
+    CHECK(family.annihilation_residual < 1.0e-13);
+    CHECK(reference.reduced_family().annihilation_residual < 1.0e-13);
+    dense::Matrix sum(n43, n43, 0.0);
+    for (size_t j = 0; j < family.values.size(); ++j) {
+      const dense::Matrix& projector = family.projectors[j];
+      CAPTURE(family.values[j]);
+      CHECK(dense::trace(projector) ==
+            approx(test_case.multiplicities[j]).epsilon(1.0e-9));
+      CHECK(dense::max_abs(
+                dense::Matrix{a * projector - family.values[j] * projector}) <
+            1.0e-10 * a_scale * std::max(1.0, dense::max_abs(projector)));
+      sum += projector;
+    }
+    CHECK(dense::max_abs(dense::Matrix{sum - dense::identity(n43)}) < 1.0e-10);
+    // The analytic speeds.
+    size_t zero_propagating_speeds = 0;
+    for (size_t k = 0; k < gp::number_of_normal_components; ++k) {
+      const double speed = gsl::at(characteristics.speeds(), k);
+      double distance = std::numeric_limits<double>::infinity();
+      for (const double value : test_case.speeds) {
+        distance = std::min(distance, std::abs(speed - value));
+      }
+      CHECK(distance < 1.0e-14 * a_scale);
+      if (not gp::NormalCharacteristics::is_kernel_field(k) and speed == 0.0) {
+        ++zero_propagating_speeds;
+      }
+    }
+    CHECK(zero_propagating_speeds ==
+          (test_case.zero_propagating_speed ? size_t{1} : size_t{0}));
+
+    // Natural modes: stationary modes and zero-speed propagating modes
+    // (the zero-speed eigenspace of M without GammaHat-b content).
+    const dense::Matrix stationary = reference.stationary_modes();
+    std::vector<blaze::DynamicVector<double>> stationary_modes{};
+    for (size_t sample = 0; sample < 3; ++sample) {
+      blaze::DynamicVector<double> mode{stationary * random_vector(n43)};
+      CHECK(max_abs_vector(blaze::DynamicVector<double>{a * mode}) <
+            1.0e-10 * a_scale * max_abs_vector(mode));
+      stationary_modes.push_back(std::move(mode));
+    }
+    std::vector<blaze::DynamicVector<double>> zero_speed_modes{};
+    {
+      size_t zero_index = 0;
+      while (test_case.speeds[zero_index] != 0.0) {
+        ++zero_index;
+      }
+      for (size_t sample = 0; sample < 2; ++sample) {
+        blaze::DynamicVector<double> x = random_vector(dense::n23);
+        for (size_t i = 0; i < 3; ++i) {
+          x[gp::VelocityIndex::b + i] = x[gp::VelocityIndex::gamma_hat + i];
+        }
+        const blaze::DynamicVector<double> mode{
+            dense::embedding(normal) *
+            reference.reduced_family().projectors[zero_index] * x};
+        if (not test_case.zero_propagating_speed) {
+          CHECK(max_abs_vector(mode) < 1.0e-10 * max_abs_vector(x));
+          continue;
+        }
+        CHECK(max_abs_vector(mode) > 1.0e-3);
+        CHECK(max_abs_vector(blaze::DynamicVector<double>{a * mode}) <
+              1.0e-10 * a_scale * max_abs_vector(mode));
+        for (size_t i = 0; i < 3; ++i) {
+          CHECK(std::abs(mode[gp::VelocityIndex::gamma_hat + i] -
+                         mode[gp::VelocityIndex::b + i]) <
+                1.0e-10 * max_abs_vector(mode));
+        }
+        zero_speed_modes.push_back(mode);
+      }
+    }
+
+    for (const double v_n : test_case.mesh_velocities) {
+      CAPTURE(v_n);
+      for (const double upwind : {0.0, 1.0, 2.0}) {
+        CAPTURE(upwind);
+        for (const auto& [sigma_p, sigma_t, sigma_g] :
+             std::array<std::array<double, 3>, 5>{{{{0.0, 0.0, 0.0}},
+                                                   {{0.0, 1.0, 0.0}},
+                                                   {{0.8, 0.3, 0.8}},
+                                                   {{0.8, 0.3, 0.1}},
+                                                   {{0.5, 0.5, 2.0}}}}) {
+          CAPTURE(sigma_p);
+          CAPTURE(sigma_t);
+          CAPTURE(sigma_g);
+          const dense::Matrix actual = to_dense(
+              assemble_dissipation(characteristics, chart, u, normal, f, upwind,
+                                   sigma_p, sigma_t, sigma_g, v_n));
+          const dense::Matrix expected =
+              reference.dissipation(upwind, sigma_p, sigma_t, sigma_g, v_n);
+          const double scale = std::max(1.0, dense::max_abs(expected));
+          for (size_t row = 0; row < n43; ++row) {
+            CAPTURE(row);
+            CHECK(std::all_of(
+                actual.begin(row), actual.end(row),
+                [](const double value) { return std::isfinite(value); }));
+          }
+          CHECK(dense::max_abs(dense::Matrix{actual - expected}) <
+                1.0e-10 * scale);
+          // The natural modes.
+          const auto check_mode = [&](const blaze::DynamicVector<double>& mode,
+                                      const double weight) {
+            const blaze::DynamicVector<double> image{actual * mode};
+            CHECK(max_abs_vector(
+                      blaze::DynamicVector<double>{image - weight * mode}) <
+                  1.0e-10 * scale * max_abs_vector(mode));
+          };
+          for (size_t j = 0; j < family.values.size(); ++j) {
+            if (family.values[j] == 0.0) {
+              continue;
+            }
+            CAPTURE(family.values[j]);
+            check_mode(blaze::DynamicVector<double>{family.projectors[j] *
+                                                    random_vector(n43)},
+                       upwind * std::abs(family.values[j] + v_n) + sigma_p);
+          }
+          for (const auto& mode : stationary_modes) {
+            check_mode(mode, upwind * std::abs(v_n) + sigma_t);
+          }
+          for (const auto& mode : zero_speed_modes) {
+            check_mode(mode, upwind * std::abs(v_n) + sigma_p);
+          }
+        }
+      }
+    }
+  }
+
+  // A pure normal jump has zero stationary-gradient penalty, including at
+  // and on either side of a zero lapse speed. Applying 1/lambda to the full
+  // flux instead of its tangential part loses precision here even though the
+  // family projector on these jumps stays bounded.
+  const std::array<double, 3> axis{{1.0, 0.0, 0.0}};
+  const gp::LogMetricChart flat{gp::Matrix3{}};
+  for (const double beta : {1.0 - 1.0e-13, 1.0, 1.0 + 1.0e-13}) {
+    CAPTURE(beta);
+    gp::PotentialVector u{};
+    u[gp::PotentialIndex::lapse] = 0.5;
+    u[gp::PotentialIndex::conformal_factor] = 1.0;
+    u[gp::PotentialIndex::shift] = beta;
+    const gp::NormalCharacteristics characteristics{flat, u, axis, f};
+    gp::VelocityVector w{};
+    w[gp::VelocityIndex::trace_extrinsic_curvature] = 0.37;
+    w[gp::VelocityIndex::theta] = -0.29;
+    gp::GradientVector q{};
+    q[0][gp::PotentialIndex::lapse] = 0.83;
+    q[0][gp::PotentialIndex::conformal_factor] = 0.19;
+    gp::VelocityVector result_w{};
+    gp::GradientVector result_q{};
+    characteristics.apply_upwind_and_penalties(
+        make_not_null(&result_w), make_not_null(&result_q), axis, w, q,
+        gp::normal_flux(flat, u, axis, w, q, f), 0.0, 0.0, 1.0, 0.0, 0.3);
+    for (const double value : flatten_target(result_w, result_q)) {
+      CHECK(std::abs(value) < 1.0e-13);
+    }
+  }
+
+  // A Theta (light) speed equal to a longitudinal shift speed: the
+  // square-free product over the distinct speeds does not annihilate the
+  // symbol (a nontrivial Jordan block), while squaring the factors of the
+  // coincident speeds does.
+  {
+    const double light = std::sqrt(4.0 / 3.0);
+    gp::PotentialVector u{};
+    u[gp::PotentialIndex::conformal_factor] = 1.0;
+    u[gp::PotentialIndex::lapse] = light;
+    const std::array<double, 3> normal{{1.0, 0.0, 0.0}};
+    const dense::Matrix a = dense::normal_matrix(u, normal, f);
+    const double gauge = std::sqrt(2.0 * light);
+    const std::vector<double> distinct{0.0,    1.0,   -1.0,  light,
+                                       -light, gauge, -gauge};
+    CHECK(dense::spectral_family(a, distinct).annihilation_residual > 1.0e-8);
+    std::vector<double> with_repeated = distinct;
+    with_repeated.push_back(light);
+    with_repeated.push_back(-light);
+    const dense::Matrix unit = dense::identity(n43);
+    dense::Matrix product = unit;
+    for (const double value : with_repeated) {
+      product = product * (a - value * unit);
+    }
+    CHECK(dense::max_abs(product) <
+          1.0e-13 * std::pow(std::max(1.0, dense::max_abs(a)),
+                             static_cast<double>(with_repeated.size())));
+  }
+}
+
 // The conformal factor is no longer positive by construction: the normal
 // operator, its characteristic decomposition and speeds reject it.
 void test_conformal_factor_positivity(const double f) {
@@ -1346,7 +2025,12 @@ SPECTRE_TEST_CASE(
     test_characteristics(all_cases, f, make_not_null(&gen));
     test_normalization_conversion(all_cases, f);
     test_upwind_and_penalties(all_cases, f, make_not_null(&gen));
+    test_moving_upwind_and_penalties(all_cases, f, make_not_null(&gen));
     test_near_collisions(f);
+    test_moving_collisions(f);
+    if (f == 1.0) {
+      test_complete_repeated_eigenspaces(make_not_null(&gen));
+    }
     test_degeneracies(f);
     test_phi_similarity(make_not_null(&gen), f);
     test_conformal_factor_positivity(f);

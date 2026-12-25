@@ -12,6 +12,7 @@
 #include <random>
 #include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "DataStructures/DataBox/Access.hpp"
@@ -20,6 +21,7 @@
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/Index.hpp"
 #include "DataStructures/SliceVariables.hpp"
+#include "DataStructures/Tensor/EagerMath/DotProduct.hpp"
 #include "DataStructures/Tensor/Slice.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "DataStructures/Variables.hpp"
@@ -82,15 +84,16 @@ using ATilde = Ccz4::Tags::ATilde<DataVector, 3>;
 
 // The package of the face state as the DG elements compute it (no
 // projection).
-gp::PackagedFaceData dg_package(const AllVariables& vars,
-                                const tnsr::i<DataVector, 3>& normal,
-                                const Direction<3>& direction) {
+gp::PackagedFaceData dg_package(
+    const AllVariables& vars, const tnsr::i<DataVector, 3>& normal,
+    const Direction<3>& direction,
+    const std::optional<tnsr::I<DataVector, 3>>& mesh_velocity = std::nullopt) {
   gp::PackagedFaceData packaged{vars.number_of_grid_points()};
   evolution::dg::Actions::detail::dg_package_data<System>(
       make_not_null(&packaged),
       Correction{gp::BoundaryCorrections::ExternalCorrection::Upwind, 1.0, 1.0,
-                 1.0, std::nullopt},
-      vars, normal, {std::nullopt}, direction, System::variables_tag_list{});
+                 1.0},
+      vars, normal, mesh_velocity, direction, System::variables_tag_list{});
   return packaged;
 }
 
@@ -165,8 +168,7 @@ void test_face_projection(const gsl::not_null<std::mt19937*> gen) {
   const AllVariables on_surface = random_face_state(gen, number_of_points);
   const auto normal = random_unit_normal(gen, number_of_points);
   const Correction correction{
-      gp::BoundaryCorrections::ExternalCorrection::Upwind, 1.0, 1.0, 1.0,
-      std::nullopt};
+      gp::BoundaryCorrections::ExternalCorrection::Upwind, 1.0, 1.0, 1.0};
   const auto reference = dg_package(on_surface, normal, direction);
 
   {
@@ -345,7 +347,8 @@ struct AdapterInputs {
   DirectionalIdMap<3, Mesh<3>> mesh_for_ghost_data;
   DirectionalIdMap<3, Mesh<2>> mortar_meshes;
   DirectionalIdMap<3, Mesh<3>> neighbor_meshes;
-  bool moving = false;
+  // The DG volume mesh velocity, disengaged on a static mesh.
+  std::optional<tnsr::I<DataVector, 3>> mesh_velocity{};
 };
 
 auto make_adapter_box(const AdapterInputs& inputs) {
@@ -368,11 +371,8 @@ auto make_adapter_box(const AdapterInputs& inputs) {
       std::unique_ptr<evolution::BoundaryCorrection>{
           std::make_unique<Correction>(
               gp::BoundaryCorrections::ExternalCorrection::Upwind, 1.0, 1.0,
-              1.0, std::nullopt)},
-      inputs.moving ? std::optional{tnsr::I<DataVector, 3>{
-                          inputs.dg_mesh.number_of_grid_points(), 0.0}}
-                    : std::optional<tnsr::I<DataVector, 3>>{},
-      unit_normals(inputs.dg_mesh),
+              1.0)},
+      inputs.mesh_velocity, unit_normals(inputs.dg_mesh),
       evolution::dg::subcell::SubcellOptions{
           4.0, 1_st, 1.0e-3, 1.0e-4, false, false,
           evolution::dg::subcell::fd::ReconstructionMethod::DimByDim, false,
@@ -419,9 +419,14 @@ std::vector<DirectionalId<3>> mortars_of(const Element<3>& element) {
 // The adapter on an element with six finite-difference neighbors: linear
 // data with H = 0 is reproduced exactly on the DG faces; a constant
 // anisotropic state gives the DG element's own package with the reversed
-// normal and therefore no boundary correction. Unsupported inputs are errors.
-void test_adapter(const bool linear) {
+// normal and therefore no boundary correction. On a moving mesh the package
+// carries the signed normal velocity of the neighbor convention (the face
+// mesh velocity, linear in the logical coordinates here and so reproduced
+// exactly, dotted with the reversed normal), and equal states still give no
+// correction. Unsupported inputs are errors.
+void test_adapter(const bool linear, const bool moving) {
   CAPTURE(linear);
+  CAPTURE(moving);
   AdapterInputs inputs{};
   inputs.element = element_with_neighbors();
   inputs.dg_mesh =
@@ -439,6 +444,15 @@ void test_adapter(const bool linear) {
   set_conforming_meshes(make_not_null(&inputs));
   const auto mortars = mortars_of(inputs.element);
   const Normals normals = unit_normals(dg_mesh);
+  if (moving) {
+    tnsr::I<DataVector, 3> velocity{dg_mesh.number_of_grid_points()};
+    for (size_t i = 0; i < 3; ++i) {
+      velocity.get(i) = 0.2 * static_cast<double>(i) - 0.35 +
+                        0.4 * dg_coords.get((i + 1) % 3) -
+                        0.15 * dg_coords.get(i);
+    }
+    inputs.mesh_velocity = std::move(velocity);
+  }
 
   auto box = make_adapter_box(inputs);
   const auto packages =
@@ -459,16 +473,32 @@ void test_adapter(const bool linear) {
     for (auto& component : reversed_normal) {
       component *= -1.0;
     }
-    const auto expected =
-        dg_package(solution(face_coords), reversed_normal, direction);
+    std::optional<tnsr::I<DataVector, 3>> face_velocity{};
+    if (moving) {
+      face_velocity =
+          data_on_slice(*inputs.mesh_velocity, dg_mesh.extents(), dim, index);
+    }
+    const auto expected = dg_package(solution(face_coords), reversed_normal,
+                                     direction, face_velocity);
     const DataVector& received = packages.at(mortar_id);
     CHECK(max_abs_difference(expected, received) < 1e-12);
+    if (moving) {
+      // The packaged normal velocity is that of the neighbor convention.
+      gp::PackagedFaceData received_package{face_mesh.number_of_grid_points()};
+      std::copy(received.begin(), received.end(), received_package.data());
+      const DataVector neighbor_normal_velocity =
+          -1.0 * get(dot_product(*face_velocity, dg_normal));
+      CHECK(max(abs(neighbor_normal_velocity)) > 0.1);
+      CHECK_ITERABLE_APPROX(
+          get(get<gp::Tags::PackagedNormalDotMeshVelocity>(received_package)),
+          neighbor_normal_velocity);
+    }
 
     if (not linear) {
       // The boundary correction between the DG element's own package and the
       // neighbor's vanishes for a constant state.
-      const auto interior =
-          dg_package(solution(face_coords), dg_normal, direction);
+      const auto interior = dg_package(solution(face_coords), dg_normal,
+                                       direction, face_velocity);
       gp::PackagedFaceData exterior{face_mesh.number_of_grid_points()};
       std::copy(received.begin(), received.end(), exterior.data());
       const size_t n = face_mesh.number_of_grid_points();
@@ -476,7 +506,7 @@ void test_adapter(const bool linear) {
       gp::Tags::GradientTarget::type q_correction{n};
       gp::Tags::PotentialRateTarget::type u_correction{n};
       Correction{gp::BoundaryCorrections::ExternalCorrection::Upwind, 1.0, 1.0,
-                 1.0, std::nullopt}
+                 1.0}
           .dg_boundary_terms<false>(
               make_not_null(&w_correction), make_not_null(&q_correction),
               make_not_null(&u_correction),
@@ -484,10 +514,12 @@ void test_adapter(const bool linear) {
               get<gp::Tags::PackagedGradients>(interior),
               get<gp::Tags::PackagedPotentials>(interior),
               get<Ccz4::Tags::NormalCovector<DataVector, 3>>(interior),
+              get<gp::Tags::PackagedNormalDotMeshVelocity>(interior),
               get<gp::Tags::PackagedVelocities>(exterior),
               get<gp::Tags::PackagedGradients>(exterior),
               get<gp::Tags::PackagedPotentials>(exterior),
               get<Ccz4::Tags::NormalCovector<DataVector, 3>>(exterior),
+              get<gp::Tags::PackagedNormalDotMeshVelocity>(exterior),
               dg::Formulation::StrongInertial);
       for (const auto& component : w_correction) {
         CHECK(max(abs(component)) < 1e-12);
@@ -545,11 +577,6 @@ void test_adapter(const bool linear) {
         evolution::dg::subcell::fd::mesh(lower_order);
     bad.neighbor_meshes[mortar_id] = lower_order;
     check_error(bad, message);
-  }
-  {
-    AdapterInputs moving = inputs;
-    moving.moving = true;
-    check_error(moving, "Moving meshes are not supported");
   }
   CHECK(gp::NeighborPackagedData::apply(db::as_access(box), {}).empty());
 }
@@ -756,8 +783,7 @@ void test_adapter_distinct_traces() {
       gp::NeighborPackagedData::apply(db::as_access(box), mortars);
   REQUIRE(packages.size() == 6);
   const Correction correction{
-      gp::BoundaryCorrections::ExternalCorrection::Upwind, 1.0, 1.0, 1.0,
-      std::nullopt};
+      gp::BoundaryCorrections::ExternalCorrection::Upwind, 1.0, 1.0, 1.0};
   for (const auto& mortar_id : mortars) {
     CAPTURE(mortar_id);
     const Direction<3>& direction = mortar_id.direction();
@@ -792,8 +818,10 @@ SPECTRE_TEST_CASE(
     "[Unit][Evolution]") {
   MAKE_GENERATOR(gen);
   test_face_projection(make_not_null(&gen));
-  test_adapter(true);
-  test_adapter(false);
+  for (const bool moving : {false, true}) {
+    test_adapter(true, moving);
+    test_adapter(false, moving);
+  }
   test_adapter_distinct_traces();
 }
 }  // namespace

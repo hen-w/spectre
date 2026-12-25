@@ -13,7 +13,11 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <string>
+#include <tuple>
+#include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "DataStructures/DataBox/DataBox.hpp"
@@ -21,13 +25,18 @@
 #include "DataStructures/DataBox/Prefixes.hpp"
 #include "DataStructures/DataVector.hpp"
 #include "DataStructures/Index.hpp"
+#include "DataStructures/Matrix.hpp"
 #include "DataStructures/SliceVariables.hpp"
 #include "DataStructures/TaggedTuple.hpp"
 #include "DataStructures/Tensor/EagerMath/Determinant.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "DataStructures/Variables.hpp"
 #include "Domain/BoundaryConditions/Periodic.hpp"
+#include "Domain/CoordinateMaps/CoordinateMap.tpp"
 #include "Domain/CoordinateMaps/Distribution.hpp"
+#include "Domain/CoordinateMaps/TimeDependent/RotScaleTrans.hpp"
+#include "Domain/CoordinateMaps/TimeDependent/RotationMatrixHelpers.hpp"
+#include "Domain/Creators/BinaryCompactObject.hpp"
 #include "Domain/Creators/DomainCreator.hpp"
 #include "Domain/Creators/NonconformingSphericalShells.hpp"
 #include "Domain/Creators/Rectilinear.hpp"
@@ -39,8 +48,14 @@
 #include "Domain/Creators/Tags/FunctionsOfTime.hpp"
 #include "Domain/Creators/Tags/InitialExtents.hpp"
 #include "Domain/Creators/Tags/InitialRefinementLevels.hpp"
+#include "Domain/Creators/TimeDependentOptions/BinaryCompactObject.hpp"
+#include "Domain/Creators/TimeDependentOptions/ExpansionMap.hpp"
+#include "Domain/Creators/TimeDependentOptions/RotationMap.hpp"
 #include "Domain/DomainHelpers.hpp"
 #include "Domain/FunctionsOfTime/FunctionOfTime.hpp"
+#include "Domain/FunctionsOfTime/PiecewisePolynomial.hpp"
+#include "Domain/FunctionsOfTime/QuaternionFunctionOfTime.hpp"
+#include "Domain/FunctionsOfTime/RegisterDerivedWithCharm.hpp"
 #include "Domain/Structure/Direction.hpp"
 #include "Domain/Structure/DirectionalId.hpp"
 #include "Domain/Structure/ElementId.hpp"
@@ -73,6 +88,7 @@
 #include "Evolution/Systems/Ccz4/GradientProjection/LocalOperators.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/PointwiseFields.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/PrepareChartFields.hpp"
+#include "Evolution/Systems/Ccz4/GradientProjection/StageGeometry.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/StepActions.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/System.hpp"
 #include "Evolution/Systems/Ccz4/GradientProjection/Tags.hpp"
@@ -85,6 +101,7 @@
 #include "NumericalAlgorithms/DiscontinuousGalerkin/Formulation.hpp"
 #include "NumericalAlgorithms/DiscontinuousGalerkin/LiftFlux.hpp"
 #include "NumericalAlgorithms/DiscontinuousGalerkin/Tags/Formulation.hpp"
+#include "NumericalAlgorithms/LinearOperators/DefiniteIntegral.hpp"
 #include "NumericalAlgorithms/LinearOperators/Filters/None.hpp"
 #include "NumericalAlgorithms/LinearOperators/Filters/Tag.hpp"
 #include "NumericalAlgorithms/LinearOperators/PartialDerivatives.tpp"
@@ -121,6 +138,7 @@
 #include "Time/Time.hpp"
 #include "Time/TimeStepId.hpp"
 #include "Time/TimeSteppers/AdamsBashforth.hpp"
+#include "Time/TimeSteppers/DormandPrince5.hpp"
 #include "Time/TimeSteppers/TimeStepper.hpp"
 #include "Utilities/ConstantExpressions.hpp"
 #include "Utilities/Gsl.hpp"
@@ -298,14 +316,15 @@ class RecordingCorrection final : public evolution::BoundaryCorrection {
     correction_.dg_boundary_terms<ForExternalBoundary>(args...);
   }
 
+  // Records the invocations of the generic optional hook of
+  // ApplyBoundaryCorrections. The gradient-projection correction itself has
+  // no such hook any more, so the assembled correction is left unchanged.
   void dg_filter_boundary_correction(
       const gsl::not_null<gp::Tags::RhsTargets::type*> corrections,
       const Mesh<2>& face_mesh,
       const bool has_nonconforming_block_connection) const {
     calls.push_back({face_mesh, has_nonconforming_block_connection,
                      corrections->number_of_grid_points()});
-    correction_.dg_filter_boundary_correction(
-        corrections, face_mesh, has_nonconforming_block_connection);
   }
 
   static std::vector<Call> calls;
@@ -552,6 +571,7 @@ PackagedVars package_face(
       make_not_null(&get<gp::Tags::PackagedGradients>(packaged)),
       make_not_null(&get<gp::Tags::PackagedPotentials>(packaged)),
       make_not_null(&get<Ccz4::Tags::NormalCovector<DataVector, 3>>(packaged)),
+      make_not_null(&get<gp::Tags::PackagedNormalDotMeshVelocity>(packaged)),
       get<Ccz4::Tags::ConformalMetric<DataVector, 3>>(face_vars),
       get<Ccz4::Tags::ConformalFactor<DataVector>>(face_vars),
       get<Ccz4::Tags::ATilde<DataVector, 3>>(face_vars),
@@ -604,10 +624,12 @@ Targets expected_corrected_targets(
           get<gp::Tags::PackagedGradients>(interior),
           get<gp::Tags::PackagedPotentials>(interior),
           get<Ccz4::Tags::NormalCovector<DataVector, 3>>(interior),
+          get<gp::Tags::PackagedNormalDotMeshVelocity>(interior),
           get<gp::Tags::PackagedVelocities>(exterior),
           get<gp::Tags::PackagedGradients>(exterior),
           get<gp::Tags::PackagedPotentials>(exterior),
           get<Ccz4::Tags::NormalCovector<DataVector, 3>>(exterior),
+          get<gp::Tags::PackagedNormalDotMeshVelocity>(exterior),
           dg::Formulation::StrongInertial);
       terms *= -3.0 * 2.0 / gsl::at(lengths, axis);
       add_slice_to_data(make_not_null(&result), terms, mesh.extents(), axis,
@@ -750,14 +772,14 @@ void emplace_element(
     const TimeStepId& time_step_id, const TimeStepId& next_time_step_id,
     const TimeDelta& step, const double kappa_1, const DataVector& eta,
     EventsAndDenseTriggers::ConstructionType events_and_dense_triggers,
-    const size_t n = number_of_points) {
+    const size_t n = number_of_points, const size_t history_order = 1) {
   ActionTesting::emplace_array_component_and_initialize<component>(
       runner, ActionTesting::NodeId{0}, ActionTesting::LocalCoreId{0}, id,
       {creator.initial_extents(), creator.initial_refinement_levels(),
        Spectral::Quadrature::GaussLobatto, time_step_id, next_time_step_id,
        step, time_step_id.substep_time(), uint64_t{0},
        ::Tags::AdaptiveSteppingDiagnostics::type{}, Vars{n, 777.0},
-       DtVars{n, 0.0}, history_tag::type{1},
+       DtVars{n, 0.0}, history_tag::type{history_order},
        std::unique_ptr<Filters::runtime::Filter<3, variables_tags>>{
            std::make_unique<Filters::runtime::None<3, variables_tags>>(
                std::nullopt)},
@@ -807,8 +829,7 @@ void test_step_actions(const bool damped) {
   RecordState::calls.clear();
   const size_t order = 3;
   const gp::BoundaryCorrections::UpwindGradientProjection correction{
-      gp::BoundaryCorrections::ExternalCorrection::Upwind, 1.0, 1.0, 1.0,
-      std::nullopt};
+      gp::BoundaryCorrections::ExternalCorrection::Upwind, 1.0, 1.0, 1.0};
   MockRuntimeSystem runner{
       cache(order, brick(0), correction, top_shell_filter_gain),
       MutableCacheTuple{}};
@@ -1391,7 +1412,7 @@ void test_linearized_operator(const gsl::not_null<std::mt19937*> gen) {
     CAPTURE(sigma);
     const gp::BoundaryCorrections::UpwindGradientProjection correction{
         gp::BoundaryCorrections::ExternalCorrection::Upwind, sigma, sigma,
-        sigma, std::nullopt};
+        sigma};
     const auto creator = brick(refinement_x);
     MockRuntimeSystem runner{cache(3, creator, correction),
                              MutableCacheTuple{}};
@@ -1449,7 +1470,7 @@ void test_linearized_operator_about_background(
     CAPTURE(sigma);
     const gp::BoundaryCorrections::UpwindGradientProjection correction{
         gp::BoundaryCorrections::ExternalCorrection::Upwind, sigma, sigma,
-        sigma, std::nullopt};
+        sigma};
     const auto creator = brick(refinement_x);
     MockRuntimeSystem runner{cache(3, creator, correction),
                              MutableCacheTuple{}};
@@ -1504,8 +1525,7 @@ void test_sphere_minkowski(const double eta) {
   CAPTURE(eta);
   const auto creator = sphere();
   const gp::BoundaryCorrections::UpwindGradientProjection correction{
-      gp::BoundaryCorrections::ExternalCorrection::Upwind, 1.0, 1.0, 1.0,
-      std::nullopt};
+      gp::BoundaryCorrections::ExternalCorrection::Upwind, 1.0, 1.0, 1.0};
   MockRuntimeSystem runner{cache(3, creator, correction), MutableCacheTuple{}};
   const auto ids = sphere_elements(make_not_null(&runner), creator, 0.3, eta);
   const size_t total = 6 * number_of_points;
@@ -1529,8 +1549,7 @@ void test_sphere_minkowski(const double eta) {
 void test_external_lift_isolation(const gsl::not_null<std::mt19937*> gen) {
   const auto creator = sphere();
   const gp::BoundaryCorrections::UpwindGradientProjection correction{
-      gp::BoundaryCorrections::ExternalCorrection::Upwind, 1.0, 1.0, 1.0,
-      std::nullopt};
+      gp::BoundaryCorrections::ExternalCorrection::Upwind, 1.0, 1.0, 1.0};
   MockRuntimeSystem runner{cache(3, creator, correction), MutableCacheTuple{}};
   const auto ids = sphere_elements(make_not_null(&runner), creator, 0.3, 0.4);
   const size_t n = number_of_points;
@@ -1624,7 +1643,7 @@ void test_sphere_linearized(const gsl::not_null<std::mt19937*> gen) {
         external_factor == 1.0
             ? gp::BoundaryCorrections::ExternalCorrection::Upwind
             : gp::BoundaryCorrections::ExternalCorrection::DoubledDissipation,
-        sigma, sigma, sigma, std::nullopt};
+        sigma, sigma, sigma};
     MockRuntimeSystem runner{cache(3, creator, correction),
                              MutableCacheTuple{}};
     const auto ids =
@@ -1679,13 +1698,12 @@ void test_sphere_linearized(const gsl::not_null<std::mt19937*> gen) {
 
 // An option setting of the boundary correction and the damping for the
 // linearization checks on shell domains: the external dissipation factor,
-// eta, the internal scalar penalties of the propagating, stationary gradient
-// and stationary GammaHat-b modes, and ShellBoundaryModesToKill.
+// eta, and the internal scalar penalties of the propagating, stationary
+// gradient and stationary GammaHat-b modes.
 struct LinearizationOptions {
   double external_factor;
   double eta;
   std::array<double, 3> penalties;
-  std::optional<size_t> shell_boundary_modes_to_kill;
 };
 
 // On spherical-harmonic shells the velocity filter of ComputeVolumeTargets
@@ -1698,34 +1716,27 @@ constexpr size_t linearization_shell_angular_modes_to_kill = 1;
 // about Minkowski space reproduces the general curved-mesh linear model
 // (GradientProjectionModel.linearized_rates_on_general_mesh), which
 // independently assembles the spherical-harmonic derivatives, the shell
-// gradient fit with its kernel completion, the shell velocity filter, the
-// characteristic projectors of the split scalar penalties, the native
-// wedge-shell transfers and the shell-side boundary-correction filter from
-// the nodal coordinates and inverse Jacobians. The errors on the points of
-// the external faces (at the inner and outer radius) and on all other points
-// are checked separately.
+// gradient fit with its kernel completion, the shell velocity filter with the
+// angular projection of the potentials, the characteristic projectors of the
+// split scalar penalties and the native wedge-shell transfers from the nodal
+// coordinates and inverse Jacobians. The errors on the points of the external
+// faces (at the inner and outer radius) and on all other points are checked
+// separately.
 void check_linearized_on_domain(
     const gsl::not_null<std::mt19937*> gen, const DomainCreator<3>& creator,
     const LinearizationOptions& options, const double inner_radius,
     const double outer_radius,
     const bool require_multiple_contributors = false) {
   const double kappa_1 = 0.3;
-  const auto& [external_factor, eta, penalties, boundary_modes_to_kill] =
-      options;
+  const auto& [external_factor, eta, penalties] = options;
   CAPTURE(external_factor);
   CAPTURE(eta);
   CAPTURE(penalties);
-  // The removed bands of the shell-side boundary filter, -1 without it.
-  const double boundary_modes =
-      boundary_modes_to_kill.has_value()
-          ? static_cast<double>(*boundary_modes_to_kill)
-          : -1.0;
-  CAPTURE(boundary_modes);
   const gp::BoundaryCorrections::UpwindGradientProjection correction{
       external_factor == 1.0
           ? gp::BoundaryCorrections::ExternalCorrection::Upwind
           : gp::BoundaryCorrections::ExternalCorrection::DoubledDissipation,
-      penalties[0], penalties[1], penalties[2], boundary_modes_to_kill};
+      penalties[0], penalties[1], penalties[2]};
   MockRuntimeSystem runner{cache(3, creator, correction, 1.0,
                                  linearization_shell_angular_modes_to_kill),
                            MutableCacheTuple{}};
@@ -1784,7 +1795,7 @@ void check_linearized_on_domain(
       geometry, layout, kappa_1, eta, Ccz4::fd::System::f, external_factor,
       DataVector{penalties[0], penalties[1], penalties[2]},
       static_cast<double>(linearization_shell_angular_modes_to_kill),
-      boundary_modes, require_multiple_contributors ? 1.0 : 0.0);
+      require_multiple_contributors ? 1.0 : 0.0);
   const double scale = max(abs(expected));
   double external_error = 0.0;
   double other_error = 0.0;
@@ -1809,42 +1820,38 @@ void check_linearized_on_domain(
 // equal, split and unequal scalar penalties at eta = 0, and at eta = 0.1.
 void test_two_shell_linearized(const gsl::not_null<std::mt19937*> gen) {
   const auto creator = two_shells();
-  for (const auto& options : std::array<LinearizationOptions, 10>{
-           {{1.0, 0.0, {{1.0, 1.0, 1.0}}, std::nullopt},
-            {2.0, 0.0, {{1.0, 1.0, 1.0}}, std::nullopt},
-            {1.0, 0.0, {{1.0, 1.0, 0.0}}, std::nullopt},
-            {2.0, 0.0, {{1.0, 1.0, 0.0}}, std::nullopt},
-            {1.0, 0.0, {{0.0, 0.0, 0.0}}, std::nullopt},
-            {2.0, 0.0, {{0.0, 0.0, 0.0}}, std::nullopt},
-            {1.0, 0.0, {{0.5, 2.0, 1.5}}, std::nullopt},
-            {2.0, 0.0, {{0.5, 2.0, 1.5}}, std::nullopt},
-            {1.0, 0.1, {{1.0, 1.0, 0.0}}, std::nullopt},
-            {2.0, 0.1, {{1.0, 1.0, 1.0}}, std::nullopt}}}) {
+  for (const auto& options :
+       std::array<LinearizationOptions, 10>{{{1.0, 0.0, {{1.0, 1.0, 1.0}}},
+                                             {2.0, 0.0, {{1.0, 1.0, 1.0}}},
+                                             {1.0, 0.0, {{1.0, 1.0, 0.0}}},
+                                             {2.0, 0.0, {{1.0, 1.0, 0.0}}},
+                                             {1.0, 0.0, {{0.0, 0.0, 0.0}}},
+                                             {2.0, 0.0, {{0.0, 0.0, 0.0}}},
+                                             {1.0, 0.0, {{0.5, 2.0, 1.5}}},
+                                             {2.0, 0.0, {{0.5, 2.0, 1.5}}},
+                                             {1.0, 0.1, {{1.0, 1.0, 0.0}}},
+                                             {2.0, 0.1, {{1.0, 1.0, 1.0}}}}}) {
     check_linearized_on_domain(gen, creator, options, 3.0, 6.0);
   }
 }
 
 // Six wedges inside one spherical-harmonic shell: additionally the
 // nonconforming wedge-shell exchange (the native interpolations in both
-// directions, combined on the single host-labeled shell mortar) and the
-// shell-side boundary-correction filter, without and with it, for both
+// directions, combined on the single host-labeled shell mortar), for both
 // external dissipation factors with equal, split and unequal scalar
 // penalties at eta = 0, and at eta = 0.1.
 void test_wedge_shell_linearized(const gsl::not_null<std::mt19937*> gen) {
   const auto creator = wedge_shell(4, 3);
-  for (const auto& options : std::array<LinearizationOptions, 12>{
-           {{1.0, 0.0, {{1.0, 1.0, 1.0}}, std::nullopt},
-            {2.0, 0.0, {{1.0, 1.0, 1.0}}, std::nullopt},
-            {1.0, 0.0, {{1.0, 1.0, 0.0}}, std::nullopt},
-            {2.0, 0.0, {{1.0, 1.0, 0.0}}, std::nullopt},
-            {1.0, 0.0, {{0.0, 0.0, 0.0}}, std::nullopt},
-            {2.0, 0.0, {{0.5, 2.0, 1.5}}, std::nullopt},
-            {1.0, 0.0, {{1.0, 1.0, 1.0}}, size_t{2}},
-            {1.0, 0.0, {{1.0, 1.0, 0.0}}, size_t{2}},
-            {2.0, 0.0, {{1.0, 1.0, 0.0}}, size_t{2}},
-            {1.0, 0.0, {{0.5, 2.0, 1.5}}, size_t{2}},
-            {1.0, 0.1, {{1.0, 1.0, 0.0}}, size_t{2}},
-            {2.0, 0.1, {{1.0, 1.0, 1.0}}, std::nullopt}}}) {
+  for (const auto& options :
+       std::array<LinearizationOptions, 9>{{{1.0, 0.0, {{1.0, 1.0, 1.0}}},
+                                            {2.0, 0.0, {{1.0, 1.0, 1.0}}},
+                                            {1.0, 0.0, {{1.0, 1.0, 0.0}}},
+                                            {2.0, 0.0, {{1.0, 1.0, 0.0}}},
+                                            {1.0, 0.0, {{0.0, 0.0, 0.0}}},
+                                            {1.0, 0.0, {{0.5, 2.0, 1.5}}},
+                                            {2.0, 0.0, {{0.5, 2.0, 1.5}}},
+                                            {1.0, 0.1, {{1.0, 1.0, 0.0}}},
+                                            {2.0, 0.1, {{1.0, 1.0, 1.0}}}}}) {
     check_linearized_on_domain(gen, creator, options, 1.0, 2.0);
   }
 }
@@ -1859,9 +1866,9 @@ void test_wedge_shell_linearized(const gsl::not_null<std::mt19937*> gen) {
 void test_refined_wedge_shell_linearized(
     const gsl::not_null<std::mt19937*> gen) {
   const auto creator = wedge_shell(4, 3, 1);
-  check_linearized_on_domain(
-      gen, creator, LinearizationOptions{1.0, 0.0, {{1.0, 1.0, 0.0}}, 2}, 1.0,
-      2.0, true);
+  check_linearized_on_domain(gen, creator,
+                             LinearizationOptions{1.0, 0.0, {{1.0, 1.0, 0.0}}},
+                             1.0, 2.0, true);
 }
 
 // A random chart state about Minkowski space with perturbations of size
@@ -1890,19 +1897,15 @@ Vars random_state(const gsl::not_null<std::mt19937*> gen, const size_t n,
 // mortar in ApplyBoundaryCorrections, with the face mesh and the conforming
 // flag of the block connection: on the conforming faces of two periodic brick
 // elements it is told so, and the corrections lifted into the targets are
-// bitwise those without the hook, even with an active shell cutoff.
+// bitwise those without the hook.
 void test_hook_invocation_conforming(const gsl::not_null<std::mt19937*> gen) {
   constexpr size_t refinement_x = 1;
   const std::vector<ElementId<3>> ids{element_id(refinement_x, 0),
                                       element_id(refinement_x, 1)};
   const auto creator = brick(refinement_x);
   const gp::BoundaryCorrections::UpwindGradientProjection plain{
-      gp::BoundaryCorrections::ExternalCorrection::Upwind, 1.0, 1.0, 0.0,
-      std::nullopt};
-  const RecordingCorrection recording{
-      gp::BoundaryCorrections::UpwindGradientProjection{
-          gp::BoundaryCorrections::ExternalCorrection::Upwind, 1.0, 1.0, 0.0,
-          size_t{2}}};
+      gp::BoundaryCorrections::ExternalCorrection::Upwind, 1.0, 1.0, 0.0};
+  const RecordingCorrection recording{plain};
   std::vector<Vars> states{};
   for (size_t e = 0; e < ids.size(); ++e) {
     states.push_back(random_state(gen, number_of_points, 1.0e-2));
@@ -1968,12 +1971,10 @@ void test_hook_invocation_conforming(const gsl::not_null<std::mt19937*> gen) {
 }
 
 // On the spherical-harmonic shell of a wedge-shell domain, the single host
-// mortar of the six nonconforming wedge neighbors calls the hook exactly once
-// with the nonconforming flag and the shell face mesh, before the lift: the
-// lifted targets with ShellBoundaryModesToKill = 4 differ from those with
-// None exactly by the lift of the filtered minus the unfiltered correction
-// on the inner face, the potential-rate input is bitwise unchanged, and no
-// other point changes. The mortar data are set directly (the wedges are not
+// mortar of the six nonconforming wedge neighbors calls the generic hook
+// exactly once with the nonconforming flag and the shell face mesh, before
+// the lift. The lifted correction changes the targets on the inner face and
+// nowhere else. The mortar data are set directly (the wedges are not
 // emplaced), and the action's mutator is applied to the shell's DataBox.
 void test_hook_invocation_wedge_shell(const gsl::not_null<std::mt19937*> gen) {
   const size_t l_max = 4;
@@ -2015,138 +2016,669 @@ void test_hook_invocation_wedge_shell(const gsl::not_null<std::mt19937*> gen) {
     return result;
   };
 
-  struct Result {
-    Targets targets;
-    PackagedVars local;
-    PackagedVars neighbor;
-    tnsr::i<DataVector, 3> normal;
-  };
-  const auto apply_corrections = [&](const std::optional<size_t>
-                                         modes_to_kill) {
-    const gp::BoundaryCorrections::UpwindGradientProjection upwind{
-        gp::BoundaryCorrections::ExternalCorrection::Upwind, 1.0, 1.0, 0.0,
-        modes_to_kill};
-    const RecordingCorrection correction{upwind};
-    MockRuntimeSystem runner{cache(3, creator, correction),
-                             MutableCacheTuple{}};
-    const Slab slab{0.0, 0.03};
-    emplace_element(make_not_null(&runner), creator, shell_id, TimeStepId{},
-                    TimeStepId{true, 0, slab.start()}, slab.duration(), 0.3,
-                    DataVector{n, 0.1}, {}, n);
-    REQUIRE(get_tag<domain::Tags::Mesh<3>>(runner, shell_id).slice_away(0) ==
-            shell_face);
-    const auto& element = get_tag<domain::Tags::Element<3>>(runner, shell_id);
-    CHECK_FALSE(
-        element.neighbors().at(Direction<3>::lower_xi()).are_conforming());
-    CHECK(element.neighbors().at(Direction<3>::lower_xi()).size() == 6);
-    REQUIRE(get_tag<evolution::dg::Tags::MortarMesh<3>>(runner, shell_id)
-                .at(mortar_id) == shell_face);
-    const auto& x = get_tag<domain::Tags::Coordinates<3, Frame::Inertial>>(
-        runner, shell_id);
-    // The inner face is the first radial point of every angular point.
-    Result result{initial_targets, PackagedVars{}, PackagedVars{},
-                  tnsr::i<DataVector, 3>{face_points}};
-    for (size_t j = 0; j < face_points; ++j) {
-      const double radius = std::sqrt(square(get<0>(x)[radial_points * j]) +
-                                      square(get<1>(x)[radial_points * j]) +
-                                      square(get<2>(x)[radial_points * j]));
-      for (size_t i = 0; i < 3; ++i) {
-        result.normal.get(i)[j] = -x.get(i)[radial_points * j] / radius;
-      }
-    }
-    tnsr::i<DataVector, 3> neighbor_normal{face_points};
-    for (size_t i = 0; i < 3; ++i) {
-      neighbor_normal.get(i) = -result.normal.get(i);
-    }
-    result.local = package_face(data_on_slice(state, extents, 0, 0),
-                                result.normal, upwind);
-    result.neighbor =
-        package_face(neighbor_face_state, neighbor_normal, upwind);
-    auto& box =
-        ActionTesting::get_databox<component>(make_not_null(&runner), shell_id);
-    db::mutate<variables_tag, targets_tag, evolution::dg::Tags::MortarData<3>,
-               evolution::dg::Tags::NormalCovectorAndMagnitude<3>>(
-        [&](const gsl::not_null<Vars*> vars,
-            const gsl::not_null<Targets*> targets, const auto mortar_data,
-            const auto normal_and_magnitude) {
-          *vars = state;
-          *targets = initial_targets;
-          auto& data = mortar_data->at(mortar_id);
-          data.local().mortar_data = owning_copy(result.local);
-          data.local().mortar_mesh = shell_face;
-          data.local().face_mesh = shell_face;
-          data.neighbor().mortar_data = owning_copy(result.neighbor);
-          data.neighbor().mortar_mesh = shell_face;
-          data.neighbor().face_mesh = shell_face;
-          Variables<tmpl::list<evolution::dg::Tags::MagnitudeOfNormal,
-                               evolution::dg::Tags::NormalCovector<3>>>
-              normal_vars{face_points};
-          get<evolution::dg::Tags::MagnitudeOfNormal>(normal_vars) =
-              normal_magnitude;
-          get<evolution::dg::Tags::NormalCovector<3>>(normal_vars) =
-              result.normal;
-          (*normal_and_magnitude)[Direction<3>::lower_xi()] =
-              std::move(normal_vars);
-        },
-        make_not_null(&box));
-    RecordingCorrection::calls.clear();
-    db::mutate_apply<evolution::dg::ApplyBoundaryCorrections<
-        false, Metavariables, 3, false>>(make_not_null(&box));
-    REQUIRE(RecordingCorrection::calls.size() == 1);
-    CHECK(RecordingCorrection::calls[0].has_nonconforming_block_connection);
-    CHECK(RecordingCorrection::calls[0].face_mesh == shell_face);
-    CHECK(RecordingCorrection::calls[0].number_of_points == face_points);
-    result.targets = get_tag<targets_tag>(runner, shell_id);
-    return result;
-  };
-
-  const Result unfiltered = apply_corrections(std::nullopt);
-  const Result filtered = apply_corrections(size_t{4});
-  // The same packaged data on both runs.
-  CHECK(unfiltered.local == filtered.local);
-  CHECK(unfiltered.neighbor == filtered.neighbor);
-  CHECK(get<gp::Tags::PotentialRateTarget>(filtered.targets) ==
-        get<gp::Tags::PotentialRateTarget>(unfiltered.targets));
-
-  // The expected change: the lift of the filtered minus the unfiltered
-  // correction of the face.
   const gp::BoundaryCorrections::UpwindGradientProjection upwind{
-      gp::BoundaryCorrections::ExternalCorrection::Upwind, 1.0, 1.0, 0.0,
-      size_t{4}};
-  Targets correction{face_points};
-  upwind.dg_boundary_terms<false>(
-      make_not_null(&get<gp::Tags::VelocityTarget>(correction)),
-      make_not_null(&get<gp::Tags::GradientTarget>(correction)),
-      make_not_null(&get<gp::Tags::PotentialRateTarget>(correction)),
-      get<gp::Tags::PackagedVelocities>(filtered.local),
-      get<gp::Tags::PackagedGradients>(filtered.local),
-      get<gp::Tags::PackagedPotentials>(filtered.local),
-      get<Ccz4::Tags::NormalCovector<DataVector, 3>>(filtered.local),
-      get<gp::Tags::PackagedVelocities>(filtered.neighbor),
-      get<gp::Tags::PackagedGradients>(filtered.neighbor),
-      get<gp::Tags::PackagedPotentials>(filtered.neighbor),
-      get<Ccz4::Tags::NormalCovector<DataVector, 3>>(filtered.neighbor),
-      dg::Formulation::StrongInertial);
-  Targets filtered_correction = correction;
-  upwind.dg_filter_boundary_correction(make_not_null(&filtered_correction),
-                                       shell_face, true);
-  Targets change = filtered_correction;
-  change -= correction;
-  ::dg::lift_flux(make_not_null(&change), radial_points, normal_magnitude);
-  CHECK(max(abs(get<gp::Tags::VelocityTarget>(change).get(0))) > 1.0e-6);
-  Targets actual_change = filtered.targets;
-  actual_change -= unfiltered.targets;
-  const Targets face_change = data_on_slice(actual_change, extents, 0, 0);
-  CHECK_VARIABLES_CUSTOM_APPROX(face_change, change,
-                                Approx::custom().epsilon(1.0e-12).scale(1.0));
+      gp::BoundaryCorrections::ExternalCorrection::Upwind, 1.0, 1.0, 0.0};
+  const RecordingCorrection correction{upwind};
+  MockRuntimeSystem runner{cache(3, creator, correction), MutableCacheTuple{}};
+  const Slab slab{0.0, 0.03};
+  emplace_element(make_not_null(&runner), creator, shell_id, TimeStepId{},
+                  TimeStepId{true, 0, slab.start()}, slab.duration(), 0.3,
+                  DataVector{n, 0.1}, {}, n);
+  REQUIRE(get_tag<domain::Tags::Mesh<3>>(runner, shell_id).slice_away(0) ==
+          shell_face);
+  const auto& element = get_tag<domain::Tags::Element<3>>(runner, shell_id);
+  CHECK_FALSE(
+      element.neighbors().at(Direction<3>::lower_xi()).are_conforming());
+  CHECK(element.neighbors().at(Direction<3>::lower_xi()).size() == 6);
+  REQUIRE(get_tag<evolution::dg::Tags::MortarMesh<3>>(runner, shell_id)
+              .at(mortar_id) == shell_face);
+  const auto& x =
+      get_tag<domain::Tags::Coordinates<3, Frame::Inertial>>(runner, shell_id);
+  // The inner face is the first radial point of every angular point.
+  tnsr::i<DataVector, 3> normal{face_points};
+  for (size_t j = 0; j < face_points; ++j) {
+    const double radius = std::sqrt(square(get<0>(x)[radial_points * j]) +
+                                    square(get<1>(x)[radial_points * j]) +
+                                    square(get<2>(x)[radial_points * j]));
+    for (size_t i = 0; i < 3; ++i) {
+      normal.get(i)[j] = -x.get(i)[radial_points * j] / radius;
+    }
+  }
+  tnsr::i<DataVector, 3> neighbor_normal{face_points};
+  for (size_t i = 0; i < 3; ++i) {
+    neighbor_normal.get(i) = -normal.get(i);
+  }
+  const PackagedVars local =
+      package_face(data_on_slice(state, extents, 0, 0), normal, upwind);
+  const PackagedVars neighbor =
+      package_face(neighbor_face_state, neighbor_normal, upwind);
+  auto& box =
+      ActionTesting::get_databox<component>(make_not_null(&runner), shell_id);
+  db::mutate<variables_tag, targets_tag, evolution::dg::Tags::MortarData<3>,
+             evolution::dg::Tags::NormalCovectorAndMagnitude<3>>(
+      [&](const gsl::not_null<Vars*> vars,
+          const gsl::not_null<Targets*> targets, const auto mortar_data,
+          const auto normal_and_magnitude) {
+        *vars = state;
+        *targets = initial_targets;
+        auto& data = mortar_data->at(mortar_id);
+        data.local().mortar_data = owning_copy(local);
+        data.local().mortar_mesh = shell_face;
+        data.local().face_mesh = shell_face;
+        data.neighbor().mortar_data = owning_copy(neighbor);
+        data.neighbor().mortar_mesh = shell_face;
+        data.neighbor().face_mesh = shell_face;
+        Variables<tmpl::list<evolution::dg::Tags::MagnitudeOfNormal,
+                             evolution::dg::Tags::NormalCovector<3>>>
+            normal_vars{face_points};
+        get<evolution::dg::Tags::MagnitudeOfNormal>(normal_vars) =
+            normal_magnitude;
+        get<evolution::dg::Tags::NormalCovector<3>>(normal_vars) = normal;
+        (*normal_and_magnitude)[Direction<3>::lower_xi()] =
+            std::move(normal_vars);
+      },
+      make_not_null(&box));
+  RecordingCorrection::calls.clear();
+  db::mutate_apply<
+      evolution::dg::ApplyBoundaryCorrections<false, Metavariables, 3, false>>(
+      make_not_null(&box));
+  REQUIRE(RecordingCorrection::calls.size() == 1);
+  CHECK(RecordingCorrection::calls[0].has_nonconforming_block_connection);
+  CHECK(RecordingCorrection::calls[0].face_mesh == shell_face);
+  CHECK(RecordingCorrection::calls[0].number_of_points == face_points);
+  const auto& targets = get_tag<targets_tag>(runner, shell_id);
+  CHECK(data_on_slice(targets, extents, 0, 0) !=
+        data_on_slice(initial_targets, extents, 0, 0));
   for (size_t r = 1; r < radial_points; ++r) {
-    CHECK(data_on_slice(filtered.targets, extents, 0, r) ==
-          data_on_slice(initial_targets, extents, 0, r));
-    CHECK(data_on_slice(unfiltered.targets, extents, 0, r) ==
+    CHECK(data_on_slice(targets, extents, 0, r) ==
           data_on_slice(initial_targets, extents, 0, r));
   }
 }
+
+// Flat spacetime has exactly zero grid-time rates for every mesh motion.
+// Exercise that physical prediction through the real BCO ten-frustum mortar
+// and the analytic outer boundary, at a time when the two scales differ.
+void test_moving_bco_free_stream() {
+  using Bco = domain::creators::BinaryCompactObject<false>;
+  using namespace domain::creators::time_dependent_options;  // NOLINT
+  using GridPoints = std::unordered_map<
+      std::string, std::variant<std::array<size_t, 3>, std::array<size_t, 2>>>;
+  using Distribution = domain::CoordinateMaps::Distribution;
+  const std::array<size_t, 3> cartesian_points{{3, 3, 3}};
+  const Bco creator{
+      Bco::CartesianCubeAtXCoord{3.0},
+      Bco::CartesianCubeAtXCoord{-3.0},
+      {{0.0, 0.0}},
+      25.5,
+      32.4,
+      1.0,
+      size_t{0},
+      GridPoints{{"ObjectA", cartesian_points},
+                 {"ObjectB", cartesian_points},
+                 {"Envelope", cartesian_points},
+                 {"OuterShell0", std::array<size_t, 2>{{3, 6}}}},
+      true,
+      Distribution::Projective,
+      {},
+      Distribution::Linear,
+      120.0,
+      true,
+      domain::creators::bco::TimeDependentMapOptions<false>{
+          0.0, ExpansionMapOptions<false>{{{1.0, -0.02, 0.003}}, 50.0, -1.0e-3},
+          RotationMapOptions<false>{{{0.01, -0.02, 0.3}}}, std::nullopt,
+          std::nullopt, std::nullopt, std::nullopt, std::nullopt},
+      analytic_minkowski()};
+  const gp::BoundaryCorrections::UpwindGradientProjection correction{
+      gp::BoundaryCorrections::ExternalCorrection::Upwind, 0.0, 1.0, 0.0};
+  MockRuntimeSystem runner{cache(1, creator, correction, 0.1, 4),
+                           MutableCacheTuple{creator.functions_of_time()}};
+  const auto ids = initial_element_ids(creator.initial_refinement_levels());
+  const auto extents = creator.initial_extents();
+  const Slab slab{0.7, 0.72};
+  REQUIRE(ids.size() == 13);
+  for (const auto& id : ids) {
+    const auto& shape = extents.at(id.block_id());
+    const size_t n = shape[0] * shape[1] * shape[2];
+    emplace_element(make_not_null(&runner), creator, id, TimeStepId{},
+                    TimeStepId{true, 0, slab.start()}, slab.duration(), 0.3,
+                    DataVector{n, 0.2}, {}, n);
+  }
+  ActionTesting::set_phase(make_not_null(&runner), Parallel::Phase::Evolve);
+  advance_time(make_not_null(&runner), ids);
+  for (const auto& id : ids) {
+    runner.force_next_action_to_be<
+        component, ::Actions::MutateApply<gp::ComputeVolumeTargets>>(id);
+  }
+  // Volume, readout preparation, face exchange, lift and finalization.
+  for (size_t action = 0; action < 5; ++action) {
+    for (const auto& id : ids) {
+      CAPTURE(id);
+      REQUIRE(ActionTesting::next_action_if_ready<component>(
+          make_not_null(&runner), id));
+    }
+  }
+  // The BCO maps select the stage operators: every block inside the envelope
+  // (cubes, frustums) is in the rigid region of RotScaleTrans, a similarity,
+  // and the spherical-harmonic wave zone is the concentric two-scale
+  // transition, with the rotation of the map.
+  const auto functions_of_time = creator.functions_of_time();
+  size_t shells = 0;
+  for (const auto& id : ids) {
+    CAPTURE(id);
+    const auto& stage = get_tag<gp::Tags::StageGeometry>(runner, id);
+    const Matrix rotation = rotation_matrix<3>(
+        get_tag<::Tags::Time>(runner, id),
+        *functions_of_time.at(domain::creators::bco::TimeDependentMapOptions<
+                              false>::rotation_name));
+    CHECK(stage.is_moving());
+    if (get_tag<domain::Tags::Mesh<3>>(runner, id).basis(1) ==
+        Spectral::Basis::SphericalHarmonic) {
+      ++shells;
+      const auto& neighbors = get_tag<domain::Tags::Element<3>>(runner, id)
+                                  .neighbors()
+                                  .at(Direction<3>::lower_xi());
+      CHECK_FALSE(neighbors.are_conforming());
+      CHECK(neighbors.size() == 10);
+      CHECK(stage.kind() == gp::StageGeometry::Kind::ConcentricShell);
+      CHECK(stage.uses_current_operators());
+      CHECK(
+          stage.filter_operators(get_tag<gp::Tags::LocalOperators>(runner, id))
+              .separable_shell_fit());
+      REQUIRE(stage.shell_rotation().has_value());
+      for (size_t i = 0; i < 3; ++i) {
+        for (size_t a = 0; a < 3; ++a) {
+          CHECK((*stage.shell_rotation())[i + 3 * a] == approx(rotation(i, a)));
+        }
+      }
+    } else {
+      CHECK(stage.kind() == gp::StageGeometry::Kind::Similarity);
+      CHECK_FALSE(stage.uses_current_operators());
+      CHECK_FALSE(stage.shell_rotation().has_value());
+    }
+    const auto& dt = get_tag<dt_variables_tag>(runner, id);
+    for (size_t i = 0; i < dt.size(); ++i) {
+      CHECK(std::abs(dt.data()[i]) < 1.0e-11);
+    }
+  }
+  CHECK(shells == 1);
+}
+
+// The Dormand-Prince 5 Butcher tableau (substep times, substep and result
+// coefficients), written out independently of TimeSteppers::DormandPrince5.
+constexpr std::array<double, 6> dp5_substep_times{
+    {0.0, 1.0 / 5.0, 3.0 / 10.0, 4.0 / 5.0, 8.0 / 9.0, 1.0}};
+const std::array<std::vector<double>, 6> dp5_update_coefficients{
+    {{1.0 / 5.0},
+     {3.0 / 40.0, 9.0 / 40.0},
+     {44.0 / 45.0, -56.0 / 15.0, 32.0 / 9.0},
+     {19372.0 / 6561.0, -25360.0 / 2187.0, 64448.0 / 6561.0, -212.0 / 729.0},
+     {9017.0 / 3168.0, -355.0 / 33.0, 46732.0 / 5247.0, 49.0 / 176.0,
+      -5103.0 / 18656.0},
+     {35.0 / 384.0, 0.0, 500.0 / 1113.0, 125.0 / 192.0, -2187.0 / 6784.0,
+      11.0 / 84.0}}};
+
+// Rotation with angular acceleration and two unequal, accelerating
+// expansions, as functions of time.
+std::unordered_map<std::string,
+                   std::unique_ptr<domain::FunctionsOfTime::FunctionOfTime>>
+dp5_functions_of_time() {
+  std::unordered_map<std::string,
+                     std::unique_ptr<domain::FunctionsOfTime::FunctionOfTime>>
+      result{};
+  using Polynomial = domain::FunctionsOfTime::PiecewisePolynomial<2>;
+  result["ExpansionA"] = std::make_unique<Polynomial>(
+      0.0, std::array<DataVector, 3>{{{1.0}, {0.2}, {-0.1}}}, 10.0);
+  result["ExpansionB"] = std::make_unique<Polynomial>(
+      0.0, std::array<DataVector, 3>{{{1.0}, {-0.05}, {0.02}}}, 10.0);
+  result["Rotation"] =
+      std::make_unique<domain::FunctionsOfTime::QuaternionFunctionOfTime<2>>(
+          0.0, std::array<DataVector, 1>{DataVector{{1.0, 0.0, 0.0, 0.0}}},
+          std::array<DataVector, 3>{
+              {{0.0, 0.0, 0.0}, {0.4, -0.3, 0.8}, {0.1, 0.2, -0.1}}},
+          10.0);
+  return result;
+}
+
+// The grid-to-inertial maps of the moving wedge-shell domain: the rigid
+// rotation and expansion of ExpansionA inside r = 1.5 (the wedges) and the
+// transition from ExpansionA at r = 1.5 to ExpansionB at the outer boundary
+// r = 2 (the shell).
+std::unique_ptr<domain::CoordinateMapBase<Frame::Grid, Frame::Inertial, 3>>
+dp5_map(const bool shell) {
+  using RotScaleTrans = domain::CoordinateMaps::TimeDependent::RotScaleTrans<3>;
+  return domain::make_coordinate_map_base<Frame::Grid, Frame::Inertial>(
+      RotScaleTrans{
+          std::pair<std::string, std::string>{"ExpansionA", "ExpansionB"},
+          "Rotation", std::nullopt, 1.5, 2.0,
+          shell ? RotScaleTrans::BlockRegion::Transition
+                : RotScaleTrans::BlockRegion::Inner});
+}
+
+// The signed normal mesh velocity packaged on one side of a mortar.
+DataVector packaged_normal_dot_mesh_velocity(const DataVector& mortar_data,
+                                             const size_t face_points) {
+  PackagedVars packaged{face_points};
+  REQUIRE(mortar_data.size() == packaged.size());
+  std::copy(mortar_data.begin(), mortar_data.end(), packaged.data());
+  return get(get<gp::Tags::PackagedNormalDotMeshVelocity>(packaged));
+}
+
+// Independent volume-action check on the nonuniform, rotating shell. For
+// the non-shifting driver R_beta = f b, so the filtered shift and b are
+// known without the nonlinear chart or the stage-geometry dispatch.
+void check_shell_volume_shift(const MockRuntimeSystem& runner,
+                              const ElementId<3>& id, const Vars& input,
+                              const Matrix& rotation,
+                              const tnsr::I<DataVector, 3>& velocity,
+                              const double gain) {
+  static_assert(not Ccz4::fd::System::shifting_shift);
+  const auto& mesh = get_tag<domain::Tags::Mesh<3>>(runner, id);
+  const auto& inv_jac = get_tag<
+      domain::Tags::InverseJacobian<3, Frame::ElementLogical, Frame::Inertial>>(
+      runner, id);
+  const size_t n = mesh.number_of_grid_points();
+  const gp::LocalOperators dense{
+      mesh, inv_jac, determinant(inv_jac), 4,
+      gp::LocalOperators::ShellFilterPolicy::General};
+  const auto filter_vector = [&](const tnsr::I<DataVector, 3>& incoming,
+                                 const double radial_gain) {
+    std::array<DataVector, gp::number_of_shell_filter_fields> fields{};
+    for (auto& field : fields) {
+      field = DataVector{n, 0.0};
+    }
+    for (size_t a = 0; a < 3; ++a) {
+      for (size_t i = 0; i < 3; ++i) {
+        gsl::at(fields, gp::PotentialIndex::shift + a) +=
+            rotation(i, a) * incoming.get(i);
+      }
+    }
+    dense.apply_shell_filter(
+        std::apply(
+            [](auto&... field) {
+              return gp::ShellFilterFields{make_not_null(&field)...};
+            },
+            fields),
+        radial_gain);
+    tnsr::I<DataVector, 3> filtered{n, 0.0};
+    for (size_t i = 0; i < 3; ++i) {
+      for (size_t a = 0; a < 3; ++a) {
+        filtered.get(i) +=
+            rotation(i, a) * gsl::at(fields, gp::PotentialIndex::shift + a);
+      }
+    }
+    return filtered;
+  };
+  using Shift = gr::Tags::Shift<DataVector, 3>;
+  using B = Ccz4::Tags::AuxiliaryShiftB<DataVector, 3>;
+  const auto expected_shift = filter_vector(get<Shift>(input), 1.0);
+  const auto expected_b = filter_vector(get<B>(input), gain);
+  const auto& state = get_tag<variables_tag>(runner, id);
+  CHECK_ITERABLE_APPROX(get<Shift>(state), expected_shift);
+  CHECK_ITERABLE_APPROX(get<B>(state), expected_b);
+  const auto& rates =
+      get<gp::Tags::PotentialRateTarget>(get_tag<targets_tag>(runner, id));
+  for (size_t i = 0; i < 3; ++i) {
+    const auto gradient = partial_derivative(
+        Scalar<DataVector>{expected_shift.get(i)}, mesh, inv_jac);
+    DataVector transport{n, 0.0};
+    for (size_t j = 0; j < 3; ++j) {
+      transport += velocity.get(j) * gradient.get(j);
+    }
+    CHECK(max(abs(transport)) > 1.0e-8);
+    CHECK_ITERABLE_APPROX(
+        rates.get(gp::PotentialIndex::shift + i),
+        DataVector{Ccz4::fd::System::f * expected_b.get(i) + transport});
+  }
+}
+
+// The physical phi rate must satisfy the fit equations at every substage.
+// Differentiate the inverse map in time at fixed grid coordinates with a
+// one-sided stencil so all samples lie in the interval of the functions of
+// time, including at the first substage. Use u=phi as the trial function.
+void check_shell_fit(const MockRuntimeSystem& runner, const ElementId<3>& id,
+                     const domain::FunctionsOfTimeMap& functions_of_time) {
+  const auto& state = get_tag<variables_tag>(runner, id);
+  const auto& phi = get<Ccz4::Tags::ConformalFactor<DataVector>>(state);
+  const auto& r = get<::Tags::dt<Ccz4::Tags::ConformalFactor<DataVector>>>(
+      get_tag<dt_variables_tag>(runner, id));
+  const auto& targets = get_tag<targets_tag>(runner, id);
+  const auto& mesh = get_tag<domain::Tags::Mesh<3>>(runner, id);
+  const auto& inverse_jacobian = get_tag<
+      domain::Tags::InverseJacobian<3, Frame::ElementLogical, Frame::Inertial>>(
+      runner, id);
+  const auto& logical_to_grid = get_tag<
+      domain::Tags::InverseJacobian<3, Frame::ElementLogical, Frame::Grid>>(
+      runner, id);
+  const auto q_grid = partial_derivative(phi, mesh, logical_to_grid);
+  const auto q = partial_derivative(phi, mesh, inverse_jacobian);
+  const auto d_r = partial_derivative(r, mesh, inverse_jacobian);
+  const double time = get_tag<::Tags::Time>(runner, id);
+  const auto& x =
+      get_tag<domain::Tags::Coordinates<3, Frame::Grid>>(runner, id);
+  const auto map = dp5_map(true);
+  const double h = 1e-5;
+  const auto k0 = map->inv_jacobian(x, time, functions_of_time);
+  const auto k1 = map->inv_jacobian(x, time + h, functions_of_time);
+  const auto k2 = map->inv_jacobian(x, time + 2 * h, functions_of_time);
+  const DataVector volume_element = 1.0 / get(determinant(inverse_jacobian));
+  const auto integrate = [&](const DataVector& value) {
+    return definite_integral(DataVector{value * volume_element}, mesh);
+  };
+  constexpr size_t field = gp::PotentialIndex::conformal_factor;
+  const auto& provisional =
+      get<gp::Tags::PotentialRateTarget>(targets).get(field);
+  CHECK(std::abs(integrate(get(r) - provisional)) <
+        1e-11 * (1.0 + integrate(abs(provisional))));
+  DataVector residual{mesh.number_of_grid_points(), 0.0};
+  DataVector magnitude{residual};
+  DataVector geometry_pairing{residual};
+  for (size_t i = 0; i < 3; ++i) {
+    DataVector geometric{mesh.number_of_grid_points(), 0.0};
+    for (size_t a = 0; a < 3; ++a) {
+      geometric += ((4.0 * (k1.get(a, i) - k0.get(a, i)) -
+                     (k2.get(a, i) - k0.get(a, i))) /
+                    (2.0 * h)) *
+                   q_grid.get(a);
+    }
+    const auto& target = get<gp::Tags::GradientTarget>(targets).get(i, field);
+    residual += q.get(i) * (d_r.get(i) + geometric - target);
+    magnitude +=
+        abs(q.get(i)) * (abs(d_r.get(i)) + abs(geometric) + abs(target));
+    geometry_pairing += q.get(i) * geometric;
+  }
+  const double scale = 1.0 + integrate(magnitude);
+  CHECK(std::abs(integrate(residual)) < 1e-9 * scale);
+  CHECK(std::abs(integrate(geometry_pairing)) > 1e-9 * scale);
+}
+
+// One Dormand-Prince 5 step of the real step actions on the moving
+// wedge-shell domain: the six wedges (three LGL points per dimension) inside
+// one spherical-harmonic shell (L = 6, three radial points, four removed
+// bands, filter gain 0.1) of NonconformingSphericalShells, with the rigid
+// rotation and expansion on the wedges and the two-scale transition on the
+// shell (RotScaleTrans maps injected into the domain), production internal
+// penalties, analytic Minkowski data on both moving boundaries and a random
+// perturbation of Minkowski as the initial state. At each of the six
+// substeps, against data computed independently of the actions:
+// - the substep time is t_0 + c_k dt of the tableau, and the stage geometry
+//   holds the map velocity at that time, is a similarity on the wedges and
+//   the concentric shell on the shell at every substep (also at t = 0, where
+//   both scales are one), and the shell rotation is the rotation matrix of
+//   the map;
+// - the native wedge-shell transfer carries the signed normal mesh velocity:
+//   with the outward normals, -(da/dt) 1.5 on the shell side and +(da/dt) 1.5
+//   on the wedge side of the interface (rotation is tangential), both in
+//   the local data and in the data received across the nonconforming
+//   interface;
+// - the shell's physical conformal-factor rate satisfies the mass and
+//   stiffness equations with an independently differenced geometric term,
+//   and the stored gradient rates vanish;
+// - the history records the filtered step-start state and every substep's
+//   physical rates in inertial components at the substep time ids;
+// - the stage input of the next substep, and finally the step result, is the
+//   algebraic-constraint projection of Y_0 + dt sum_j a_kj F_j with the
+//   tableau coefficients, the recorded step-start state Y_0 and the recorded
+//   rates F_j, with unchanged stored gradients.
+void test_moving_wedge_shell_dormand_prince(
+    const gsl::not_null<std::mt19937*> gen) {
+  const size_t l_max = 6;
+  const size_t radial_points = 3;
+  const auto creator = wedge_shell(l_max, radial_points);
+  Domain<3> domain = creator.create_domain();
+  REQUIRE(domain.blocks().size() == 7);
+  for (size_t block_id = 0; block_id < 7; ++block_id) {
+    domain.inject_time_dependent_map_for_block(block_id,
+                                               dp5_map(block_id == 6));
+  }
+  const gp::BoundaryCorrections::UpwindGradientProjection correction{
+      gp::BoundaryCorrections::ExternalCorrection::Upwind, 0.0, 1.0, 0.0};
+  const double filter_gain = 0.1;
+  MockRuntimeSystem runner{
+      CacheTuple{std::move(domain),
+                 std::make_unique<TimeSteppers::DormandPrince5>(), kappa_3,
+                 EventsAndTriggers{}, correction.get_clone(),
+                 ::dg::Formulation::StrongInertial,
+                 creator.external_boundary_conditions(),
+                 std::make_unique<Minkowski>(), filter_gain, size_t{4}},
+      MutableCacheTuple{dp5_functions_of_time()}};
+  const auto functions_of_time = dp5_functions_of_time();
+  const ElementId<3> shell_id{6};
+  const auto ids = initial_element_ids(creator.initial_refinement_levels());
+  REQUIRE(ids.size() == 7);
+  const size_t shell_face_points = (l_max + 1) * (2 * l_max + 1);
+  const auto points = [&](const ElementId<3>& id) {
+    return id == shell_id ? radial_points * shell_face_points : size_t{27};
+  };
+  // Within the step-size limit of the elements for the random state.
+  const double dt = 0.02;
+  const Slab slab{0.0, dt};
+  for (const auto& id : ids) {
+    emplace_element(make_not_null(&runner), creator, id, TimeStepId{},
+                    TimeStepId{true, 0, slab.start()}, slab.duration(), 0.3,
+                    DataVector{points(id), 0.2}, {}, points(id), 5);
+  }
+  ActionTesting::set_phase(make_not_null(&runner), Parallel::Phase::Evolve);
+  advance_time(make_not_null(&runner), ids);
+  for (const auto& id : ids) {
+    auto& box =
+        ActionTesting::get_databox<component>(make_not_null(&runner), id);
+    const Vars state = random_state(gen, points(id), 1.0e-2);
+    db::mutate<variables_tag>(
+        [&state](const gsl::not_null<Vars*> vars) { *vars = state; },
+        make_not_null(&box));
+  }
+  REQUIRE(get_tag<domain::Tags::Mesh<3>>(runner, shell_id).basis(1) ==
+          Spectral::Basis::SphericalHarmonic);
+  REQUIRE(get_tag<domain::Tags::Mesh<3>>(runner, shell_id)
+              .number_of_grid_points() == points(shell_id));
+
+  using evolve_actions =
+      tmpl::push_back<gp::step_actions, ::Actions::MutateApply<AdvanceTime<>>>;
+  constexpr size_t number_of_actions = tmpl::size<evolve_actions>::value;
+  constexpr size_t volume_targets_index =
+      tmpl::index_of<evolve_actions,
+                     ::Actions::MutateApply<gp::ComputeVolumeTargets>>::value;
+  constexpr size_t time_derivative_index =
+      tmpl::index_of<evolve_actions,
+                     evolution::dg::Actions::ComputeTimeDerivative<
+                         3, gp::System, AllStepChoosers, false, false>>::value;
+  constexpr size_t boundary_corrections_index = tmpl::index_of<
+      evolve_actions,
+      evolution::dg::Actions::ApplyBoundaryCorrectionsToTimeDerivative<
+          3, false>>::value;
+  constexpr size_t finalize_index =
+      tmpl::index_of<evolve_actions,
+                     ::Actions::MutateApply<gp::FinalizeTimeDerivative>>::value;
+  constexpr size_t record_index =
+      tmpl::index_of<evolve_actions,
+                     ::Actions::MutateApply<RecordTimeStepperData<
+                         gp::SystemWithBoundaryReadouts>>>::value;
+  static_assert(volume_targets_index < time_derivative_index and
+                time_derivative_index < boundary_corrections_index and
+                boundary_corrections_index < finalize_index and
+                finalize_index < record_index);
+
+  const double t_0 = get_tag<::Tags::Time>(runner, shell_id);
+  CHECK(t_0 == 0.0);
+  std::unordered_map<ElementId<3>, Vars> step_start{};
+  std::unordered_map<ElementId<3>, std::vector<DtVars>> rates{};
+  const auto custom = Approx::custom().epsilon(1.0e-12).scale(1.0);
+  for (size_t substep = 0; substep < 6; ++substep) {
+    CAPTURE(substep);
+    const double time = get_tag<::Tags::Time>(runner, shell_id);
+    CHECK(time == approx(t_0 + gsl::at(dp5_substep_times, substep) * dt));
+    const double expansion_rate =
+        functions_of_time.at("ExpansionA")->func_and_deriv(time)[1][0];
+    CHECK(std::abs(expansion_rate) > 0.1);
+    // The fourth internal stage has both nonzero rotation and unequal scales.
+    Vars input_for_volume_check{};
+    if (substep == 4) {
+      input_for_volume_check = get_tag<variables_tag>(runner, shell_id);
+    }
+    for (size_t action = 0; action < number_of_actions; ++action) {
+      for (const auto& id : ids) {
+        CHECK(get_tag<::Tags::TimeStepId>(runner, id).substep() == substep);
+        REQUIRE(ActionTesting::next_action_if_ready<component>(
+            make_not_null(&runner), id));
+      }
+      if (action == volume_targets_index) {
+        for (const auto& id : ids) {
+          CAPTURE(id);
+          const bool is_shell = id == shell_id;
+          const auto map = dp5_map(is_shell);
+          const auto& grid_coordinates =
+              get_tag<domain::Tags::Coordinates<3, Frame::Grid>>(runner, id);
+          auto [inertial, grid_inverse_jacobian, jacobian, velocity] =
+              map->coords_frame_velocity_jacobians(grid_coordinates, time,
+                                                   functions_of_time);
+          const auto& stage = get_tag<gp::Tags::StageGeometry>(runner, id);
+          REQUIRE(stage.is_moving());
+          for (size_t i = 0; i < 3; ++i) {
+            CHECK_ITERABLE_APPROX(stage.mesh_velocity()->get(i),
+                                  velocity.get(i));
+          }
+          // The concentric two-scale shell takes the separable fit at every
+          // substep, also at t = 0 where both scales are one; the rigid
+          // wedges are similarities.
+          CHECK(stage.kind() == (is_shell
+                                     ? gp::StageGeometry::Kind::ConcentricShell
+                                     : gp::StageGeometry::Kind::Similarity));
+          CHECK(stage.similarity_jacobian().has_value() == not is_shell);
+          if (is_shell) {
+            CHECK(stage
+                      .filter_operators(
+                          get_tag<gp::Tags::LocalOperators>(runner, id))
+                      .separable_shell_fit());
+          }
+          CHECK(stage.shell_rotation().has_value() == is_shell);
+          if (is_shell) {
+            const Matrix rotation =
+                rotation_matrix<3>(time, *functions_of_time.at("Rotation"));
+            if (substep == 4) {
+              check_shell_volume_shift(runner, id, input_for_volume_check,
+                                       rotation, velocity, filter_gain);
+            }
+            for (size_t i = 0; i < 3; ++i) {
+              for (size_t a = 0; a < 3; ++a) {
+                CHECK((*stage.shell_rotation())[i + 3 * a] ==
+                      approx(rotation(i, a)));
+              }
+            }
+          }
+          if (substep == 0) {
+            step_start.insert_or_assign(id, get_tag<variables_tag>(runner, id));
+          }
+        }
+      } else if (action == time_derivative_index or
+                 action == boundary_corrections_index) {
+        // The signed normal mesh velocity across the native transfer.
+        const auto& shell_mortar =
+            get_tag<evolution::dg::Tags::MortarData<3>>(runner, shell_id)
+                .at(DirectionalId<3>{Direction<3>::lower_xi(), shell_id});
+        const DataVector shell_side = packaged_normal_dot_mesh_velocity(
+            shell_mortar.local().mortar_data.value(), shell_face_points);
+        CHECK_ITERABLE_CUSTOM_APPROX(
+            shell_side, DataVector(shell_face_points, -1.5 * expansion_rate),
+            custom);
+        if (action == boundary_corrections_index) {
+          const DataVector received = packaged_normal_dot_mesh_velocity(
+              shell_mortar.neighbor().mortar_data.value(), shell_face_points);
+          CHECK_ITERABLE_CUSTOM_APPROX(
+              received, DataVector(shell_face_points, 1.5 * expansion_rate),
+              custom);
+        }
+        for (const auto& id : ids) {
+          if (id == shell_id) {
+            continue;
+          }
+          const auto& element = get_tag<domain::Tags::Element<3>>(runner, id);
+          std::optional<Direction<3>> toward_shell{};
+          for (const auto& [direction, neighbors] : element.neighbors()) {
+            if (neighbors.ids().contains(shell_id)) {
+              toward_shell = direction;
+            }
+          }
+          REQUIRE(toward_shell.has_value());
+          const auto& wedge_mortar =
+              get_tag<evolution::dg::Tags::MortarData<3>>(runner, id)
+                  .at(DirectionalId<3>{*toward_shell, shell_id});
+          const DataVector wedge_side = packaged_normal_dot_mesh_velocity(
+              wedge_mortar.local().mortar_data.value(), 9);
+          CHECK_ITERABLE_CUSTOM_APPROX(
+              wedge_side, DataVector(9, 1.5 * expansion_rate), custom);
+          if (action == boundary_corrections_index) {
+            const DataVector received = packaged_normal_dot_mesh_velocity(
+                wedge_mortar.neighbor().mortar_data.value(), 9);
+            CHECK_ITERABLE_CUSTOM_APPROX(
+                received, DataVector(9, -1.5 * expansion_rate), custom);
+          }
+        }
+      } else if (action == finalize_index) {
+        for (const auto& id : ids) {
+          CAPTURE(id);
+          const DtVars& dt_vars = get_tag<dt_variables_tag>(runner, id);
+          check_gradient_rates_zero(dt_vars);
+          rates[id].push_back(dt_vars);
+        }
+        check_shell_fit(runner, shell_id, functions_of_time);
+      } else if (action == record_index) {
+        for (const auto& id : ids) {
+          CAPTURE(id);
+          const auto& history = get_tag<history_tag>(runner, id);
+          const TimeStepId& time_step_id =
+              get_tag<::Tags::TimeStepId>(runner, id);
+          CHECK(time_step_id.substep() == substep);
+          CHECK(time_step_id.substep_time() ==
+                approx(t_0 + gsl::at(dp5_substep_times, substep) * dt));
+          REQUIRE(history.size() == 1);
+          CHECK(history[0].time_step_id.substep() == 0);
+          REQUIRE(history[0].value.has_value());
+          CHECK(*history[0].value == step_start.at(id));
+          CHECK(history[0].derivative == rates.at(id)[0]);
+          REQUIRE(history.substeps().size() == substep);
+          for (size_t j = 1; j <= substep; ++j) {
+            CHECK(history.substeps()[j - 1].time_step_id.substep() == j);
+            CHECK(history.substeps()[j - 1].derivative == rates.at(id)[j]);
+          }
+        }
+      }
+    }
+    // The stage input of the next substep (or the step result).
+    const std::vector<double>& coefficients =
+        gsl::at(dp5_update_coefficients, substep);
+    for (const auto& id : ids) {
+      CAPTURE(id);
+      Vars expected = step_start.at(id);
+      for (size_t j = 0; j < coefficients.size(); ++j) {
+        expected += coefficients[j] * dt * rates.at(id)[j];
+      }
+      gp::EnforceAlgebraicConstraints::apply(
+          make_not_null(
+              &get<Ccz4::Tags::ConformalMetric<DataVector, 3>>(expected)),
+          make_not_null(&get<Ccz4::Tags::ATilde<DataVector, 3>>(expected)));
+      const Vars& actual = get_tag<variables_tag>(runner, id);
+      CHECK_VARIABLES_CUSTOM_APPROX(actual, expected, custom);
+      CHECK(get<gp::Tags::PotentialGradients>(actual) ==
+            get<gp::Tags::PotentialGradients>(step_start.at(id)));
+    }
+  }
+  CHECK(get_tag<::Tags::Time>(runner, shell_id) == approx(t_0 + dt));
+  CHECK(get_tag<::Tags::TimeStepId>(runner, shell_id).substep() == 0);
+}
 }  // namespace
+
+// [[TimeOut, 60]]
+SPECTRE_TEST_CASE(
+    "Unit.Evolution.Systems.Ccz4.GradientProjection.StepActions.MovingDp5",
+    "[Unit][Evolution]") {
+  domain::creators::register_derived_with_charm();
+  domain::FunctionsOfTime::register_derived_with_charm();
+  register_factory_classes_with_charm<Metavariables>();
+  register_classes_with_charm<TimeSteppers::DormandPrince5>();
+  register_classes_with_charm<Filters::runtime::None<3, variables_tags>>();
+  MAKE_GENERATOR(gen);
+  test_moving_wedge_shell_dormand_prince(make_not_null(&gen));
+}
 
 // [[TimeOut, 60]]
 SPECTRE_TEST_CASE("Unit.Evolution.Systems.Ccz4.GradientProjection.StepActions",
@@ -2154,6 +2686,7 @@ SPECTRE_TEST_CASE("Unit.Evolution.Systems.Ccz4.GradientProjection.StepActions",
   pypp::SetupLocalPythonEnvironment local_python_env(
       "Evolution/Systems/Ccz4/GradientProjection/");
   domain::creators::register_derived_with_charm();
+  domain::FunctionsOfTime::register_derived_with_charm();
   register_factory_classes_with_charm<Metavariables>();
   register_classes_with_charm<TimeSteppers::AdamsBashforth>();
   register_classes_with_charm<Filters::runtime::None<3, variables_tags>>();
@@ -2171,4 +2704,5 @@ SPECTRE_TEST_CASE("Unit.Evolution.Systems.Ccz4.GradientProjection.StepActions",
   test_external_lift_isolation(make_not_null(&gen));
   test_hook_invocation_conforming(make_not_null(&gen));
   test_hook_invocation_wedge_shell(make_not_null(&gen));
+  test_moving_bco_free_stream();
 }

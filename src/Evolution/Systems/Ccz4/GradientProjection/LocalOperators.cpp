@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstddef>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -78,10 +79,8 @@ constexpr double shell_derivative_tolerance = 1.0e-12;
 // of the Spherepack transforms from the properties the shell velocity filter
 // relies on.
 constexpr double shell_filter_tolerance = 1.0e-11;
-// The shell velocity filter uses its separable evaluation when the largest
-// relative deviation of the mass from rho(i) w_Omega(j) is at most this.
-// Both evaluations are the same operator up to that deviation, so the
-// dispatch cannot change the filter by more than this relative amount.
+// Historical filter choice on the reference mesh. Moving stages select
+// their operators from the configured map and element geometry.
 constexpr double shell_mass_separability_threshold = 1.0e-13;
 
 // A batch of F functions on a shell with N_r radial points is stored as a
@@ -163,6 +162,31 @@ void logical_gradient(const gsl::not_null<double*> logical,
                 2 * angular_size, harmonics, 0.0);
 }
 
+// sum_a (\hat D_a (I (x) S))^T f_a for a batch of logical fluxes f_a stored
+// as three consecutive nodal batches, with the angular functions `synthesis`
+// (S) and their stacked native derivatives `trial_derivatives`: the
+// transpose of the logical gradient of trial functions with radial nodal
+// values, which are returned.
+void radial_nodal_gradient_transpose(const gsl::not_null<double*> radial_values,
+                                     const double* const logical,
+                                     const size_t number_of_fields,
+                                     const Mesh<3>& mesh,
+                                     const Matrix& synthesis,
+                                     const Matrix& trial_derivatives) {
+  const size_t rows = mesh.extents(0) * number_of_fields;
+  const size_t angular_size = synthesis.rows();
+  const size_t harmonics = synthesis.columns();
+  DataVector radial_derivatives{rows * harmonics};
+  apply_angular(make_not_null(radial_derivatives.data()), logical, rows,
+                synthesis, 'N', harmonics, angular_size, 0.0);
+  apply_radial(radial_values,
+               Spectral::differentiation_matrix(mesh.slice_through(0)), 'T',
+               radial_derivatives.data(), number_of_fields * harmonics);
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+  apply_angular(radial_values, logical + rows * angular_size, rows,
+                trial_derivatives, 'N', harmonics, 2 * angular_size, 1.0);
+}
+
 // sum_a (\hat D_a B)^T f_a for a batch of logical fluxes f_a stored as three
 // consecutive nodal batches: the transpose of `logical_gradient`.
 void logical_gradient_transpose(const gsl::not_null<double*> coefficients,
@@ -171,19 +195,11 @@ void logical_gradient_transpose(const gsl::not_null<double*> coefficients,
                                 const Mesh<3>& mesh,
                                 const ShellAngularOperators& angular) {
   const size_t rows = mesh.extents(0) * number_of_fields;
-  const size_t angular_size = angular.synthesis.rows();
   const size_t harmonics = angular.synthesis.columns();
-  DataVector radial_derivatives{rows * harmonics};
   DataVector radial_values{rows * harmonics};
-  apply_angular(make_not_null(radial_derivatives.data()), logical, rows,
-                angular.synthesis, 'N', harmonics, angular_size, 0.0);
-  apply_radial(make_not_null(radial_values.data()),
-               Spectral::differentiation_matrix(mesh.slice_through(0)), 'T',
-               radial_derivatives.data(), number_of_fields * harmonics);
-  // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
-  apply_angular(make_not_null(radial_values.data()),
-                logical + rows * angular_size, rows, angular.trial_derivatives,
-                'N', harmonics, 2 * angular_size, 1.0);
+  radial_nodal_gradient_transpose(make_not_null(radial_values.data()), logical,
+                                  number_of_fields, mesh, angular.synthesis,
+                                  angular.trial_derivatives);
   apply_radial(coefficients,
                Spectral::modal_to_nodal_matrix(mesh.slice_through(0)), 'T',
                radial_values.data(), number_of_fields * harmonics);
@@ -589,6 +605,53 @@ void retained_space(const gsl::not_null<Matrix*> basis,
     column += degree_basis.columns();
   }
 }
+// The largest relative deviation of m / W from the radial masses.
+double mass_separability_residual(const Mesh<3>& mesh, const DataVector& mass,
+                                  const DataVector& radial_mass) {
+  const std::vector<double>& angular_weights =
+      ylm::get_spherepack_cache(mesh.extents(1) - 1).integration_weights();
+  const size_t radial_size = mesh.extents(0);
+  double residual = 0.0;
+  for (size_t j = 0; j < angular_weights.size(); ++j) {
+    for (size_t i = 0; i < radial_size; ++i) {
+      residual = std::max(
+          residual, std::abs(mass[i + radial_size * j] / angular_weights[j] -
+                             radial_mass[i]) /
+                        radial_mass[i]);
+    }
+  }
+  return residual;
+}
+
+// On a concentric shell the squared norms of the inverse-Jacobian rows
+// are constant over each sphere. Average over its nodes to obtain the radial
+// and tangential metric profiles.
+std::pair<DataVector, DataVector> concentric_shell_metric(
+    const Mesh<3>& mesh, const std::array<DataVector, 9>& inverse_jacobian) {
+  const size_t radial_size = mesh.extents(0);
+  const size_t angular_size = mesh.number_of_grid_points() / radial_size;
+  const auto squared_row_norm = [&inverse_jacobian](const size_t row,
+                                                    const size_t point) {
+    double result = 0.0;
+    for (size_t k = 0; k < 3; ++k) {
+      result += square(gsl::at(inverse_jacobian, row + 3 * k)[point]);
+    }
+    return result;
+  };
+  DataVector radial_metric{radial_size, 0.0};
+  DataVector tangential_metric{radial_size, 0.0};
+  for (size_t j = 0; j < angular_size; ++j) {
+    for (size_t i = 0; i < radial_size; ++i) {
+      const size_t point = i + radial_size * j;
+      radial_metric[i] += squared_row_norm(0, point);
+      tangential_metric[i] +=
+          0.5 * (squared_row_norm(1, point) + squared_row_norm(2, point));
+    }
+  }
+  radial_metric /= static_cast<double>(angular_size);
+  tangential_metric /= static_cast<double>(angular_size);
+  return {std::move(radial_metric), std::move(tangential_metric)};
+}
 }  // namespace
 
 ShellAngularOperators::ShellAngularOperators(const size_t l_max_in)
@@ -678,6 +741,77 @@ ShellAngularOperators::ShellAngularOperators(const size_t l_max_in)
 const ShellAngularOperators& shell_angular_operators(const size_t l_max) {
   static const auto cache = make_static_cache<CacheRange<2, 151>>(
       [](const size_t l) { return ShellAngularOperators{l}; });
+  return cache(l_max);
+}
+
+ShellAngularEigensystem::ShellAngularEigensystem(const size_t l_max_in)
+    : l_max(l_max_in) {
+  const ShellAngularOperators& angular = shell_angular_operators(l_max);
+  const std::vector<double>& weights =
+      ylm::get_spherepack_cache(l_max).integration_weights();
+  const size_t angular_size = angular.synthesis.rows();
+  const size_t harmonics = angular.synthesis.columns();
+  kernel_size = angular.kernel.columns();
+  // Let L L^T = S^T W S. Left singular vectors U of
+  // L^{-1} [T_1^T W^{1/2}, T_2^T W^{1/2}] give Z = L^{-T} U. Computing
+  // the singular values of the derivatives themselves keeps the nullspace
+  // accurate without squaring their condition number in a stiffness matrix.
+  Matrix weighted_synthesis(angular_size, harmonics);
+  Matrix derivative_transpose(harmonics, 2 * angular_size);
+  for (size_t j = 0; j < angular_size; ++j) {
+    const double weight = std::sqrt(weights[j]);
+    for (size_t n = 0; n < harmonics; ++n) {
+      weighted_synthesis(j, n) = weight * angular.synthesis(j, n);
+      derivative_transpose(n, j) = weight * angular.trial_derivatives(j, n);
+      derivative_transpose(n, angular_size + j) =
+          weight * angular.trial_derivatives(angular_size + j, n);
+    }
+  }
+  Matrix gram_factor = blaze::trans(weighted_synthesis) * weighted_synthesis;
+  blaze::blas_int_t info = 0;
+  blaze::potrf('L', static_cast<blaze::blas_int_t>(harmonics),
+               gram_factor.data(),
+               static_cast<blaze::blas_int_t>(gram_factor.spacing()), &info);
+  if (info != 0) {
+    ERROR("Cholesky factorization of the angular Gram matrix failed at L = "
+          << l_max << " with info = " << info);
+  }
+  triangular_solve(make_not_null(derivative_transpose.data()),
+                   derivative_transpose.spacing(), 'N', gram_factor,
+                   2 * angular_size);
+  Matrix left{};
+  blaze::DynamicVector<double> singular_values{};
+  blaze::gesvd(derivative_transpose, left, singular_values, 'S', 'N');
+  const size_t rank = harmonics - kernel_size;
+  if (not(singular_values[rank] <=
+              shell_kernel_tolerance * singular_values[0] and
+          square(singular_values[rank - 1] / singular_values[0]) >
+              fit_minimum_relative_eigenvalue)) {
+    ERROR("The weighted angular derivatives at L = "
+          << l_max << " do not have the expected well-separated kernel of size "
+          << kernel_size << ". Singular values: " << singular_values);
+  }
+  // Increasing eigenvalues with all native null modes first.
+  coefficients = Matrix(harmonics, harmonics);
+  eigenvalues = DataVector{harmonics, 0.0};
+  for (size_t k = 0; k < harmonics; ++k) {
+    const size_t column = harmonics - 1 - k;
+    for (size_t row = 0; row < harmonics; ++row) {
+      coefficients(row, k) = left(row, column);
+    }
+    if (k >= kernel_size) {
+      eigenvalues[k] = square(singular_values[column]);
+    }
+  }
+  triangular_solve(make_not_null(coefficients.data()), coefficients.spacing(),
+                   'T', gram_factor, harmonics);
+  synthesis = angular.synthesis * coefficients;
+  trial_derivatives = angular.trial_derivatives * coefficients;
+}
+
+const ShellAngularEigensystem& shell_angular_eigensystem(const size_t l_max) {
+  static const auto cache = make_static_cache<CacheRange<2, 151>>(
+      [](const size_t l) { return ShellAngularEigensystem{l}; });
   return cache(l_max);
 }
 
@@ -908,27 +1042,48 @@ const ShellFilterAngularSpaces& shell_filter_angular_spaces(
   return *entry;
 }
 
-GeneralShellFilter::GeneralShellFilter(const Mesh<3>& mesh,
-                                       const DataVector& mass,
-                                       const size_t angular_modes_to_kill)
-    : mesh_(mesh), angular_modes_to_kill_(angular_modes_to_kill), mass_(mass) {
+ShellFilter::ShellFilter(const Mesh<3>& mesh, const DataVector& mass,
+                         const size_t angular_modes_to_kill,
+                         const Policy policy)
+    : mesh_(mesh), angular_modes_to_kill_(angular_modes_to_kill) {
   check_shell_filter_input(mesh, mass, angular_modes_to_kill);
   const size_t radial_size = mesh.extents(0);
-  spaces_ =
-      &shell_filter_angular_spaces(mesh.extents(1) - 1, angular_modes_to_kill);
-  const ShellFilterAngularSpaces& spaces = *spaces_;
+  const size_t l_max = mesh.extents(1) - 1;
+  spaces_ = &shell_filter_angular_spaces(l_max, angular_modes_to_kill);
+  const std::vector<double>& angular_weights =
+      ylm::get_spherepack_cache(l_max).integration_weights();
+  const size_t angular_size = angular_weights.size();
+  radial_weights_ = DataVector{radial_size, 0.0};
+  for (size_t j = 0; j < angular_size; ++j) {
+    for (size_t i = 0; i < radial_size; ++i) {
+      radial_weights_[i] += mass[i + radial_size * j] / angular_weights[j];
+    }
+  }
+  radial_weights_ /= static_cast<double>(angular_size);
   const Matrix& nodal_to_modal =
       Spectral::nodal_to_modal_matrix(mesh.slice_through(0));
   top_radial_mode_ = DataVector{radial_size};
   for (size_t i = 0; i < radial_size; ++i) {
     top_radial_mode_[i] = nodal_to_modal(radial_size - 1, i);
   }
+  if (policy == Policy::Separable or
+      (policy == Policy::FromReferenceMass and
+       mass_separability_residual(mesh, mass, radial_weights_) <=
+           shell_mass_separability_threshold)) {
+    for (size_t i = 0; i < radial_size; ++i) {
+      top_radial_mode_[i] /= radial_weights_[i];
+    }
+    top_radial_mode_ /=
+        std::sqrt(sum(radial_weights_ * square(top_radial_mode_)));
+    return;
+  }
+  general_mass_ = mass;
+  const auto& spaces = *spaces_;
   const DataVector sqrt_mass = sqrt(mass);
   for (size_t rank = 0; rank < 3; ++rank) {
     const Matrix& basis = gsl::at(spaces.retained_bases, rank);
     const size_t dimension = basis.columns();
     const size_t rows = basis.rows();
-    const size_t angular_size = mass.size() / radial_size;
     Matrix& factors = gsl::at(factors_, rank);
     factors = Matrix(dimension, (radial_size + 1) * dimension, 0.0);
     Matrix weighted_basis(rows, dimension);
@@ -973,20 +1128,24 @@ GeneralShellFilter::GeneralShellFilter(const Mesh<3>& mesh,
   }
 }
 
-void GeneralShellFilter::apply(const ShellFilterFields& fields,
+void ShellFilter::apply_fields(const FieldSpan fields,
                                const double gain) const {
-  apply_rank({fields[0].get(), fields[1].get(), fields[2].get(),
-              fields[3].get(), fields[4].get()},
-             2, gain);
-  apply_rank({fields[5].get(), fields[6].get()}, 0, gain);
-  apply_rank({fields[7].get(), fields[8].get(), fields[9].get(),
-              fields[10].get(), fields[11].get(), fields[12].get()},
-             1, gain);
+  const auto apply_rank = [&](const FieldSpan group, const size_t rank) {
+    if (general_mass_.size() == 0) {
+      apply_separable(group, rank, gain);
+    } else {
+      apply_general(group, rank, gain);
+    }
+  };
+  // Both arrays start with the five STF components followed by two scalars.
+  apply_rank(fields.first<5>(), 2);
+  apply_rank(fields.subspan<PotentialIndex::conformal_factor, 2>(), 0);
+  // The velocities include both the shift rate and GammaHat-b here.
+  apply_rank(fields.subspan(PotentialIndex::shift), 1);
 }
 
-void GeneralShellFilter::apply_rank(const std::vector<DataVector*>& fields,
-                                    const size_t rank,
-                                    const double gain) const {
+void ShellFilter::apply_general(const FieldSpan fields, const size_t rank,
+                                const double gain) const {
   const size_t number_of_points = mesh_.number_of_grid_points();
   const size_t radial_size = mesh_.extents(0);
   const size_t angular_size = number_of_points / radial_size;
@@ -1015,7 +1174,7 @@ void GeneralShellFilter::apply_rank(const std::vector<DataVector*>& fields,
         for (size_t i = 0; i < radial_size; ++i) {
           const size_t point = i + radial_size * j;
           values(g + groups * i, j + angular_size * c) =
-              mass_[point] * field[point];
+              general_mass_[point] * field[point];
         }
       }
     }
@@ -1076,74 +1235,8 @@ void GeneralShellFilter::apply_rank(const std::vector<DataVector*>& fields,
   }
 }
 
-void GeneralShellFilter::pup(PUP::er& p) {
-  p | mesh_;
-  p | angular_modes_to_kill_;
-  p | mass_;
-  p | top_radial_mode_;
-  p | factors_;
-  if (p.isUnpacking() and mass_.size() != 0) {
-    spaces_ = &shell_filter_angular_spaces(mesh_.extents(1) - 1,
-                                           angular_modes_to_kill_);
-  }
-}
-
-bool operator==(const GeneralShellFilter& lhs, const GeneralShellFilter& rhs) {
-  return lhs.mesh_ == rhs.mesh_ and
-         lhs.angular_modes_to_kill_ == rhs.angular_modes_to_kill_ and
-         lhs.mass_ == rhs.mass_ and
-         lhs.top_radial_mode_ == rhs.top_radial_mode_ and
-         lhs.factors_ == rhs.factors_;
-}
-
-bool operator!=(const GeneralShellFilter& lhs, const GeneralShellFilter& rhs) {
-  return not(lhs == rhs);
-}
-
-SeparableShellFilter::SeparableShellFilter(const Mesh<3>& mesh,
-                                           const DataVector& mass,
-                                           const size_t angular_modes_to_kill)
-    : mesh_(mesh), angular_modes_to_kill_(angular_modes_to_kill) {
-  check_shell_filter_input(mesh, mass, angular_modes_to_kill);
-  const size_t radial_size = mesh.extents(0);
-  const size_t l_max = mesh.extents(1) - 1;
-  // Builds and checks the angular spaces.
-  spaces_ = &shell_filter_angular_spaces(l_max, angular_modes_to_kill);
-  const std::vector<double>& angular_weights =
-      ylm::get_spherepack_cache(l_max).integration_weights();
-  const size_t angular_size = angular_weights.size();
-  radial_weights_ = DataVector{radial_size, 0.0};
-  for (size_t j = 0; j < angular_size; ++j) {
-    for (size_t i = 0; i < radial_size; ++i) {
-      radial_weights_[i] += mass[i + radial_size * j] / angular_weights[j];
-    }
-  }
-  radial_weights_ /= static_cast<double>(angular_size);
-  const Matrix& nodal_to_modal =
-      Spectral::nodal_to_modal_matrix(mesh.slice_through(0));
-  top_radial_mode_ = DataVector{radial_size};
-  for (size_t i = 0; i < radial_size; ++i) {
-    top_radial_mode_[i] =
-        nodal_to_modal(radial_size - 1, i) / radial_weights_[i];
-  }
-  top_radial_mode_ /=
-      std::sqrt(sum(radial_weights_ * square(top_radial_mode_)));
-}
-
-void SeparableShellFilter::apply(const ShellFilterFields& fields,
-                                 const double gain) const {
-  apply_rank({fields[0].get(), fields[1].get(), fields[2].get(),
-              fields[3].get(), fields[4].get()},
-             2, gain);
-  apply_rank({fields[5].get(), fields[6].get()}, 0, gain);
-  apply_rank({fields[7].get(), fields[8].get(), fields[9].get(),
-              fields[10].get(), fields[11].get(), fields[12].get()},
-             1, gain);
-}
-
-void SeparableShellFilter::apply_rank(const std::vector<DataVector*>& fields,
-                                      const size_t rank,
-                                      const double gain) const {
+void ShellFilter::apply_separable(const FieldSpan fields, const size_t rank,
+                                  const double gain) const {
   const size_t number_of_points = mesh_.number_of_grid_points();
   const size_t radial_size = mesh_.extents(0);
   const size_t angular_size = number_of_points / radial_size;
@@ -1225,27 +1318,29 @@ void SeparableShellFilter::apply_rank(const std::vector<DataVector*>& fields,
   }
 }
 
-void SeparableShellFilter::pup(PUP::er& p) {
+void ShellFilter::pup(PUP::er& p) {
   p | mesh_;
   p | angular_modes_to_kill_;
   p | radial_weights_;
   p | top_radial_mode_;
+  p | general_mass_;
+  p | factors_;
   if (p.isUnpacking() and radial_weights_.size() != 0) {
     spaces_ = &shell_filter_angular_spaces(mesh_.extents(1) - 1,
                                            angular_modes_to_kill_);
   }
 }
 
-bool operator==(const SeparableShellFilter& lhs,
-                const SeparableShellFilter& rhs) {
+bool operator==(const ShellFilter& lhs, const ShellFilter& rhs) {
   return lhs.mesh_ == rhs.mesh_ and
          lhs.angular_modes_to_kill_ == rhs.angular_modes_to_kill_ and
          lhs.radial_weights_ == rhs.radial_weights_ and
-         lhs.top_radial_mode_ == rhs.top_radial_mode_;
+         lhs.top_radial_mode_ == rhs.top_radial_mode_ and
+         lhs.general_mass_ == rhs.general_mass_ and
+         lhs.factors_ == rhs.factors_;
 }
 
-bool operator!=(const SeparableShellFilter& lhs,
-                const SeparableShellFilter& rhs) {
+bool operator!=(const ShellFilter& lhs, const ShellFilter& rhs) {
   return not(lhs == rhs);
 }
 
@@ -1254,10 +1349,50 @@ LocalOperators::LocalOperators(
     const InverseJacobian<DataVector, 3, Frame::ElementLogical,
                           Frame::Inertial>& inverse_jacobian,
     const Scalar<DataVector>& det_inverse_jacobian,
-    const size_t shell_angular_modes_to_kill)
-    : mesh_(mesh),
-      spherical_shell_(mesh.basis(1) == Spectral::Basis::SphericalHarmonic),
-      shell_angular_modes_to_kill_(shell_angular_modes_to_kill) {
+    const size_t shell_angular_modes_to_kill,
+    const ShellFilterPolicy shell_filter_policy)
+    : shell_angular_modes_to_kill_(shell_angular_modes_to_kill) {
+  initialize(mesh, inverse_jacobian, det_inverse_jacobian);
+  if (spherical_shell_) {
+    build_spherical_shell(mesh, inverse_jacobian);
+    shell_filter_ = ShellFilter{mesh, mass_, shell_angular_modes_to_kill,
+                                shell_filter_policy};
+  } else {
+    build_tensor_product(mesh);
+  }
+}
+
+LocalOperators LocalOperators::concentric_shell(
+    const Mesh<3>& mesh,
+    const InverseJacobian<DataVector, 3, Frame::ElementLogical,
+                          Frame::Inertial>& inverse_jacobian,
+    const Scalar<DataVector>& det_inverse_jacobian,
+    const size_t shell_angular_modes_to_kill) {
+  if (mesh.basis(1) != Spectral::Basis::SphericalHarmonic) {
+    ERROR(
+        "LocalOperators::concentric_shell requires a spherical-harmonic "
+        "shell, but got the mesh "
+        << mesh);
+  }
+  LocalOperators result{};
+  result.shell_angular_modes_to_kill_ = shell_angular_modes_to_kill;
+  result.initialize(mesh, inverse_jacobian, det_inverse_jacobian);
+  result.shell_filter_ =
+      ShellFilter{mesh, result.mass_, shell_angular_modes_to_kill,
+                  ShellFilterPolicy::Separable};
+  const auto [radial_metric, tangential_metric] =
+      concentric_shell_metric(mesh, result.inverse_jacobian_);
+  result.build_separable_shell(radial_metric, tangential_metric);
+  return result;
+}
+
+void LocalOperators::initialize(
+    const Mesh<3>& mesh,
+    const InverseJacobian<DataVector, 3, Frame::ElementLogical,
+                          Frame::Inertial>& inverse_jacobian,
+    const Scalar<DataVector>& det_inverse_jacobian) {
+  mesh_ = mesh;
+  spherical_shell_ = mesh.basis(1) == Spectral::Basis::SphericalHarmonic;
   if (spherical_shell_) {
     if (mesh.basis(0) != Spectral::Basis::Legendre or
         mesh.quadrature(0) != Spectral::Quadrature::GaussLobatto or
@@ -1279,7 +1414,7 @@ LocalOperators::LocalOperators(
           "but got "
           << mesh);
     }
-    check_shell_angular_modes_to_kill(mesh, shell_angular_modes_to_kill);
+    check_shell_angular_modes_to_kill(mesh, shell_angular_modes_to_kill_);
   } else {
     for (size_t d = 0; d < 3; ++d) {
       if (mesh.basis(d) != Spectral::Basis::Legendre or
@@ -1344,38 +1479,6 @@ LocalOperators::LocalOperators(
     for (size_t i = 0; i < 3; ++i) {
       gsl::at(inverse_jacobian_, a + 3 * i) = inverse_jacobian.get(a, i);
     }
-  }
-  if (spherical_shell_) {
-    build_spherical_shell(mesh, inverse_jacobian);
-    general_shell_filter_ =
-        GeneralShellFilter{mesh, mass_, shell_angular_modes_to_kill};
-    separable_shell_filter_ =
-        SeparableShellFilter{mesh, mass_, shell_angular_modes_to_kill};
-    // The largest relative deviation of the mass from rho(i) w_Omega(j),
-    // which decides the shell-filter dispatch and bounds the difference of
-    // the two evaluations.
-    const std::vector<double>& angular_weights =
-        ylm::get_spherepack_cache(mesh.extents(1) - 1).integration_weights();
-    const size_t radial_size = mesh.extents(0);
-    DataVector radial_mass{radial_size, 0.0};
-    for (size_t j = 0; j < angular_weights.size(); ++j) {
-      for (size_t i = 0; i < radial_size; ++i) {
-        radial_mass[i] += mass_[i + radial_size * j] / angular_weights[j];
-      }
-    }
-    radial_mass /= static_cast<double>(angular_weights.size());
-    shell_mass_separability_residual_ = 0.0;
-    for (size_t j = 0; j < angular_weights.size(); ++j) {
-      for (size_t i = 0; i < radial_size; ++i) {
-        shell_mass_separability_residual_ =
-            std::max(shell_mass_separability_residual_,
-                     std::abs(mass_[i + radial_size * j] / angular_weights[j] -
-                              radial_mass[i]) /
-                         radial_mass[i]);
-      }
-    }
-  } else {
-    build_tensor_product(mesh);
   }
 }
 
@@ -1749,6 +1852,173 @@ void LocalOperators::build_spherical_shell(
   }
 }
 
+void LocalOperators::build_separable_shell(
+    const DataVector& radial_metric, const DataVector& tangential_metric) {
+  const DataVector& radial_mass = shell_filter_.radial_weights();
+  const size_t radial_size = mesh_.extents(0);
+  const ShellAngularEigensystem& eigensystem =
+      shell_angular_eigensystem(mesh_.extents(1) - 1);
+  const size_t harmonics = eigensystem.coefficients.columns();
+  const size_t kernel_size = eigensystem.kernel_size;
+  const size_t modes = harmonics - kernel_size;
+  const Matrix& differentiation =
+      Spectral::differentiation_matrix(mesh_.slice_through(0));
+  // D_r^T diag(rho g_r) D_r.
+  Matrix radial_stiffness(radial_size, radial_size, 0.0);
+  for (size_t b = 0; b < radial_size; ++b) {
+    for (size_t a = 0; a < radial_size; ++a) {
+      for (size_t i = 0; i < radial_size; ++i) {
+        radial_stiffness(a, b) += differentiation(i, a) * radial_mass[i] *
+                                  radial_metric[i] * differentiation(i, b);
+      }
+    }
+  }
+  // The bordered kernel matrix A_0 + s rho rho^T (any s > 0 gives the same
+  // solution with rho^T f = 0; this s matches the scales) and the A_k.
+  double trace = 0.0;
+  for (size_t a = 0; a < radial_size; ++a) {
+    trace += radial_stiffness(a, a);
+  }
+  const double border = trace / sum(square(radial_mass));
+  separable_radial_factors_ =
+      Matrix(radial_size, radial_size * (modes + 1), 0.0);
+  const auto block = [this, radial_size](const size_t index) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    return separable_radial_factors_.data() +
+           index * radial_size * separable_radial_factors_.spacing();
+  };
+  const size_t spacing = separable_radial_factors_.spacing();
+  for (size_t b = 0; b < radial_size; ++b) {
+    for (size_t a = 0; a < radial_size; ++a) {
+      // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+      block(0)[a + spacing * b] =
+          radial_stiffness(a, b) + border * radial_mass[a] * radial_mass[b];
+      for (size_t m = 0; m < modes; ++m) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+        block(1 + m)[a + spacing * b] =
+            radial_stiffness(a, b) +
+            (a == b ? eigensystem.eigenvalues[kernel_size + m] *
+                          radial_mass[a] * tangential_metric[a]
+                    : 0.0);
+      }
+    }
+  }
+  // The eigenvalues of the reduced stiffness in the M-orthonormal
+  // coordinates: those of rho^{-1/2} A_k rho^{-1/2}, without the radially
+  // constant direction for the kernel columns.
+  {
+    double smallest = std::numeric_limits<double>::infinity();
+    double largest = 0.0;
+    Matrix scaled(radial_size, radial_size);
+    blaze::DynamicVector<double> eigenvalues(radial_size);
+    // A_k grows monotonically with lambda in the positive-semidefinite
+    // ordering. The smallest and largest positive lambdas bound all the
+    // positive modes. Check the kernel block on its complement separately.
+    for (const size_t index : {size_t{0}, size_t{1}, modes}) {
+      for (size_t b = 0; b < radial_size; ++b) {
+        for (size_t a = 0; a < radial_size; ++a) {
+          scaled(a, b) =
+              (index == 0
+                   ? radial_stiffness(a, b)
+                   // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+                   : block(index)[a + spacing * b]) /
+              std::sqrt(radial_mass[a] * radial_mass[b]);
+        }
+      }
+      blaze::syev(scaled, eigenvalues, 'N', 'L');
+      smallest = std::min(smallest, eigenvalues[index == 0 ? 1 : 0]);
+      largest = std::max(largest, eigenvalues[radial_size - 1]);
+    }
+    if (not(smallest > fit_minimum_relative_eigenvalue * largest)) {
+      ERROR(
+          "The separable gradient-fit stiffness restricted to the "
+          "complement of the shell derivative kernel is too ill-conditioned "
+          "for an accurate solve: smallest/largest eigenvalue = "
+          << smallest << "/" << largest << " is below the bound "
+          << fit_minimum_relative_eigenvalue << " on the mesh " << mesh_);
+    }
+  }
+  for (size_t index = 0; index < modes + 1; ++index) {
+    lower_cholesky(make_not_null(block(index)), radial_size, spacing, mesh_,
+                   "radial matrix of the separable shell fit");
+  }
+  separable_shell_fit_ = true;
+}
+
+void LocalOperators::solve_separable_shell(
+    const gsl::not_null<double*> radial_values, const double* const logical,
+    const double* const weighted_rates, const size_t number_of_fields) const {
+  const size_t radial_size = mesh_.extents(0);
+  const ShellAngularEigensystem& eigensystem =
+      shell_angular_eigensystem(mesh_.extents(1) - 1);
+  const size_t angular_size = eigensystem.synthesis.rows();
+  const size_t harmonics = eigensystem.synthesis.columns();
+  const size_t kernel_size = eigensystem.kernel_size;
+  const size_t rows = radial_size * number_of_fields;
+  const size_t spacing = separable_radial_factors_.spacing();
+  // The right-hand sides in radial nodal values and the angular columns of
+  // Z, and the projections (SZ)^T M r* of the provisional rates.
+  radial_nodal_gradient_transpose(radial_values, logical, number_of_fields,
+                                  mesh_, eigensystem.synthesis,
+                                  eigensystem.trial_derivatives);
+  DataVector projections{rows * kernel_size};
+  apply_angular(make_not_null(projections.data()), weighted_rates, rows,
+                eigensystem.synthesis, 'N', kernel_size, angular_size, 0.0);
+  const DataVector& radial_mass = shell_filter_.radial_weights();
+  const double total_mass = sum(radial_mass);
+  for (size_t n = 0; n < harmonics; ++n) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    double* const columns = radial_values.get() + rows * n;
+    const bool kernel = n < kernel_size;
+    if (kernel) {
+      // The consistent right-hand side b - (1^T b / 1^T rho) rho of the
+      // solution with rho^T f = 0.
+      for (size_t field = 0; field < number_of_fields; ++field) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+        double* const column = columns + radial_size * field;
+        double total = 0.0;
+        for (size_t i = 0; i < radial_size; ++i) {
+          // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+          total += column[i];
+        }
+        for (size_t i = 0; i < radial_size; ++i) {
+          // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+          column[i] -= total / total_mass * radial_mass[i];
+        }
+      }
+    }
+    blaze::blas_int_t info = 0;
+    blaze::potrs(
+        'L', static_cast<blaze::blas_int_t>(radial_size),
+        static_cast<blaze::blas_int_t>(number_of_fields),
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+        separable_radial_factors_.data() +
+            (kernel ? 0 : 1 + n - kernel_size) * radial_size * spacing,
+        static_cast<blaze::blas_int_t>(spacing), columns,
+        static_cast<blaze::blas_int_t>(radial_size), &info);
+    if (info != 0) {
+      ERROR(
+          "Cholesky solve of the separable shell gradient fit failed with "
+          "info = "
+          << info);
+    }
+    if (kernel) {
+      // The completion by the M-projection of the provisional rate onto the
+      // kernel function 1 (SZ)_n, whose M-norm squared is sum rho.
+      for (size_t field = 0; field < number_of_fields; ++field) {
+        double projection = 0.0;
+        for (size_t i = 0; i < radial_size; ++i) {
+          projection += projections[i + radial_size * field + rows * n];
+        }
+        for (size_t i = 0; i < radial_size; ++i) {
+          // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+          columns[i + radial_size * field] += projection / total_mass;
+        }
+      }
+    }
+  }
+}
+
 double LocalOperators::mean(const DataVector& field) const {
   return sum(mass_ * field) / volume_;
 }
@@ -1760,7 +2030,23 @@ size_t LocalOperators::number_of_retained_modes() const {
 
 Matrix LocalOperators::derivative_kernel() const {
   require_spherical_shell("derivative_kernel");
-  return trial_functions(shell_kernel_);
+  if (not separable_shell_fit_) {
+    return trial_functions(shell_kernel_);
+  }
+  const auto& angular = shell_angular_eigensystem(mesh_.extents(1) - 1);
+  const size_t radial_size = mesh_.extents(0);
+  const double normalization =
+      1.0 / std::sqrt(sum(shell_filter_.radial_weights()));
+  Matrix kernel(mesh_.number_of_grid_points(), angular.kernel_size);
+  for (size_t k = 0; k < angular.kernel_size; ++k) {
+    for (size_t j = 0; j < angular.synthesis.rows(); ++j) {
+      for (size_t i = 0; i < radial_size; ++i) {
+        kernel(i + radial_size * j, k) =
+            normalization * angular.synthesis(j, k);
+      }
+    }
+  }
+  return kernel;
 }
 
 Matrix LocalOperators::trial_functions(const Matrix& coefficients) const {
@@ -1973,7 +2259,6 @@ void LocalOperators::fit_spherical_shell(
   const size_t angular_size = angular.synthesis.rows();
   const size_t harmonics = angular.synthesis.columns();
   const size_t trial_size = radial_size * harmonics;
-  const size_t kernel_size = shell_kernel_.columns();
   const size_t batch_size = number_of_points * NumberOfFields;
   const size_t rows = radial_size * NumberOfFields;
 
@@ -2003,54 +2288,18 @@ void LocalOperators::fit_spherical_shell(
       }
     }
   }
-  DataVector batch_coefficients{trial_size * NumberOfFields};
-  // Right-hand sides sum_i (D_i B)^T M q*_i, one column per field.
-  Matrix coefficients(trial_size, NumberOfFields);
-  logical_gradient_transpose(make_not_null(batch_coefficients.data()),
-                             logical.data(), NumberOfFields, mesh_, angular);
-  for (size_t n = 0; n < harmonics; ++n) {
-    for (size_t field = 0; field < NumberOfFields; ++field) {
-      for (size_t k = 0; k < radial_size; ++k) {
-        coefficients(k + radial_size * n, field) =
-            batch_coefficients[k + radial_size * field + rows * n];
-      }
-    }
+  if (separable_shell_fit_) {
+    const ShellAngularEigensystem& eigensystem =
+        shell_angular_eigensystem(mesh_.extents(1) - 1);
+    DataVector radial_values{trial_size * NumberOfFields};
+    solve_separable_shell(make_not_null(radial_values.data()), logical.data(),
+                          weighted_rates.data(), NumberOfFields);
+    apply_angular(make_not_null(weighted_rates.data()), radial_values.data(),
+                  rows, eigensystem.synthesis, 'T', angular_size, harmonics,
+                  0.0);
+  } else {
+    fit_dense_shell(make_not_null(&weighted_rates), logical, NumberOfFields);
   }
-  // The M-projections of the provisional rates onto the M-orthonormal
-  // kernel functions, Y^T B^T M r* with Y = L_G^{-T} N~.
-  synthesize_transpose(make_not_null(batch_coefficients.data()),
-                       weighted_rates.data(), NumberOfFields, mesh_, angular);
-  Matrix rate_coefficients(trial_size, NumberOfFields);
-  for (size_t n = 0; n < harmonics; ++n) {
-    for (size_t field = 0; field < NumberOfFields; ++field) {
-      for (size_t k = 0; k < radial_size; ++k) {
-        rate_coefficients(k + radial_size * n, field) =
-            batch_coefficients[k + radial_size * field + rows * n];
-      }
-    }
-  }
-  Matrix kernel_projections(kernel_size, NumberOfFields);
-  dgemm_('T', 'N', kernel_size, NumberOfFields, trial_size, 1.0,
-         shell_kernel_.data(), shell_kernel_.spacing(),
-         rate_coefficients.data(), rate_coefficients.spacing(), 0.0,
-         kernel_projections.data(), kernel_projections.spacing());
-  // The fit, completed with the kernel functions.
-  solve_spherical_shell(make_not_null(coefficients.data()), NumberOfFields,
-                        coefficients.spacing());
-  dgemm_('N', 'N', trial_size, NumberOfFields, kernel_size, 1.0,
-         shell_kernel_.data(), shell_kernel_.spacing(),
-         kernel_projections.data(), kernel_projections.spacing(), 1.0,
-         coefficients.data(), coefficients.spacing());
-  for (size_t n = 0; n < harmonics; ++n) {
-    for (size_t field = 0; field < NumberOfFields; ++field) {
-      for (size_t k = 0; k < radial_size; ++k) {
-        batch_coefficients[k + radial_size * field + rows * n] =
-            coefficients(k + radial_size * n, field);
-      }
-    }
-  }
-  synthesize(make_not_null(weighted_rates.data()), batch_coefficients.data(),
-             NumberOfFields, mesh_, angular);
   for (size_t field = 0; field < NumberOfFields; ++field) {
     DataVector& result = gsl::at(*fields, field);
     result.destructive_resize(number_of_points);
@@ -2061,6 +2310,67 @@ void LocalOperators::fit_spherical_shell(
       }
     }
   }
+}
+
+void LocalOperators::fit_dense_shell(const gsl::not_null<DataVector*> rates,
+                                     const DataVector& logical,
+                                     const size_t number_of_fields) const {
+  DataVector& weighted_rates = *rates;
+  const size_t radial_size = mesh_.extents(0);
+  const ShellAngularOperators& angular =
+      shell_angular_operators(mesh_.extents(1) - 1);
+  const size_t harmonics = angular.synthesis.columns();
+  const size_t trial_size = radial_size * harmonics;
+  const size_t kernel_size = shell_kernel_.columns();
+  const size_t rows = radial_size * number_of_fields;
+  DataVector batch_coefficients{trial_size * number_of_fields};
+  // Right-hand sides sum_i (D_i B)^T M q*_i, one column per field.
+  Matrix coefficients(trial_size, number_of_fields);
+  logical_gradient_transpose(make_not_null(batch_coefficients.data()),
+                             logical.data(), number_of_fields, mesh_, angular);
+  for (size_t n = 0; n < harmonics; ++n) {
+    for (size_t field = 0; field < number_of_fields; ++field) {
+      for (size_t k = 0; k < radial_size; ++k) {
+        coefficients(k + radial_size * n, field) =
+            batch_coefficients[k + radial_size * field + rows * n];
+      }
+    }
+  }
+  // The M-projections of the provisional rates onto the M-orthonormal
+  // kernel functions, Y^T B^T M r* with Y = L_G^{-T} N~.
+  synthesize_transpose(make_not_null(batch_coefficients.data()),
+                       weighted_rates.data(), number_of_fields, mesh_, angular);
+  Matrix rate_coefficients(trial_size, number_of_fields);
+  for (size_t n = 0; n < harmonics; ++n) {
+    for (size_t field = 0; field < number_of_fields; ++field) {
+      for (size_t k = 0; k < radial_size; ++k) {
+        rate_coefficients(k + radial_size * n, field) =
+            batch_coefficients[k + radial_size * field + rows * n];
+      }
+    }
+  }
+  Matrix kernel_projections(kernel_size, number_of_fields);
+  dgemm_('T', 'N', kernel_size, number_of_fields, trial_size, 1.0,
+         shell_kernel_.data(), shell_kernel_.spacing(),
+         rate_coefficients.data(), rate_coefficients.spacing(), 0.0,
+         kernel_projections.data(), kernel_projections.spacing());
+  // The fit, completed with the kernel functions.
+  solve_spherical_shell(make_not_null(coefficients.data()), number_of_fields,
+                        coefficients.spacing());
+  dgemm_('N', 'N', trial_size, number_of_fields, kernel_size, 1.0,
+         shell_kernel_.data(), shell_kernel_.spacing(),
+         kernel_projections.data(), kernel_projections.spacing(), 1.0,
+         coefficients.data(), coefficients.spacing());
+  for (size_t n = 0; n < harmonics; ++n) {
+    for (size_t field = 0; field < number_of_fields; ++field) {
+      for (size_t k = 0; k < radial_size; ++k) {
+        batch_coefficients[k + radial_size * field + rows * n] =
+            coefficients(k + radial_size * n, field);
+      }
+    }
+  }
+  synthesize(make_not_null(weighted_rates.data()), batch_coefficients.data(),
+             number_of_fields, mesh_, angular);
 }
 
 void LocalOperators::solve_spherical_shell(
@@ -2165,28 +2475,19 @@ void LocalOperators::apply_filter(
 void LocalOperators::apply_shell_filter(const ShellFilterFields& fields,
                                         const double gain) const {
   require_spherical_shell("apply_shell_filter");
-  if (shell_mass_separability_residual_ <= shell_mass_separability_threshold) {
-    separable_shell_filter_.apply(fields, gain);
-  } else {
-    general_shell_filter_.apply(fields, gain);
-  }
+  shell_filter_.apply(fields, gain);
 }
 
-void LocalOperators::apply_shell_filter_general(const ShellFilterFields& fields,
-                                                const double gain) const {
-  require_spherical_shell("apply_shell_filter_general");
-  general_shell_filter_.apply(fields, gain);
+void LocalOperators::apply_shell_angular_projection(
+    const ShellPotentialFields& fields) const {
+  require_spherical_shell("apply_shell_angular_projection");
+  shell_filter_.project_angular(fields);
 }
 
 double LocalOperators::shell_mass_separability_residual() const {
   require_spherical_shell("shell_mass_separability_residual");
-  return shell_mass_separability_residual_;
-}
-
-void LocalOperators::apply_shell_filter_separable(
-    const ShellFilterFields& fields, const double gain) const {
-  require_spherical_shell("apply_shell_filter_separable");
-  separable_shell_filter_.apply(fields, gain);
+  return mass_separability_residual(mesh_, mass_,
+                                    shell_filter_.radial_weights());
 }
 
 void LocalOperators::pup(PUP::er& p) {
@@ -2205,9 +2506,9 @@ void LocalOperators::pup(PUP::er& p) {
   p | shell_kernel_reflector_factors_;
   p | shell_kernel_;
   p | shell_angular_modes_to_kill_;
-  p | general_shell_filter_;
-  p | separable_shell_filter_;
-  p | shell_mass_separability_residual_;
+  p | shell_filter_;
+  p | separable_shell_fit_;
+  p | separable_radial_factors_;
 }
 
 bool operator==(const LocalOperators& lhs, const LocalOperators& rhs) {
@@ -2227,10 +2528,9 @@ bool operator==(const LocalOperators& lhs, const LocalOperators& rhs) {
          lhs.shell_kernel_ == rhs.shell_kernel_ and
          lhs.shell_angular_modes_to_kill_ ==
              rhs.shell_angular_modes_to_kill_ and
-         lhs.general_shell_filter_ == rhs.general_shell_filter_ and
-         lhs.separable_shell_filter_ == rhs.separable_shell_filter_ and
-         lhs.shell_mass_separability_residual_ ==
-             rhs.shell_mass_separability_residual_;
+         lhs.shell_filter_ == rhs.shell_filter_ and
+         lhs.separable_shell_fit_ == rhs.separable_shell_fit_ and
+         lhs.separable_radial_factors_ == rhs.separable_radial_factors_;
 }
 
 bool operator!=(const LocalOperators& lhs, const LocalOperators& rhs) {

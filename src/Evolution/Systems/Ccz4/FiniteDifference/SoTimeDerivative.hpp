@@ -4,6 +4,8 @@
 
 #include <cmath>
 #include <cstddef>
+#include <optional>
+#include <tuple>
 
 #include "DataStructures/DataBox/AsAccess.hpp"
 #include "DataStructures/DataBox/DataBox.hpp"
@@ -16,6 +18,8 @@
 #include "DataStructures/Tensor/Tensor.hpp"
 #include "DataStructures/Variables.hpp"
 #include "DataStructures/VectorImpl.hpp"
+#include "Domain/CoordinateMaps/CoordinateMap.hpp"
+#include "Domain/CoordinateMaps/Tags.hpp"
 #include "Domain/FunctionsOfTime/Tags.hpp"
 #include "Domain/Tags.hpp"
 #include "Evolution/DgSubcell/Tags/Coordinates.hpp"
@@ -44,6 +48,7 @@
 #include "Utilities/ErrorHandling/Assert.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
 #include "Utilities/Gsl.hpp"
+#include "Utilities/StdArrayHelpers.hpp"
 #include "Utilities/TMPL.hpp"
 
 /*!
@@ -518,6 +523,38 @@ static void apply(
 }  // namespace detail
 
 /*!
+ * \brief Add the transport \f$v^i\partial_iY\f$ by the mesh velocity
+ * \f$v^i\f$ to the time derivative of every physical field \f$Y\f$ of
+ * `System::original_evolved_variables_tags`, with the inertial first
+ * derivatives `derivs` on the same points.
+ *
+ * \details This converts the inertial right-hand side to the grid-time
+ * (fixed grid coordinate) right-hand side of a moving mesh. The stored
+ * gradients are not transported.
+ */
+template <size_t Dim, typename DtTagsList, typename DerivTagsList>
+void add_mesh_velocity_transport(
+    const gsl::not_null<Variables<DtTagsList>*> dt_vars,
+    const tnsr::I<DataVector, Dim>& mesh_velocity,
+    const Variables<DerivTagsList>& derivs) {
+  tmpl::for_each<typename System::original_evolved_variables_tags>(
+      [&dt_vars, &mesh_velocity,
+       &derivs]<typename Tag>(tmpl::type_<Tag> /*meta*/) {
+        auto& dt_field = get<::Tags::dt<Tag>>(*dt_vars);
+        const auto& d_field =
+            get<::Tags::deriv<Tag, tmpl::size_t<Dim>, Frame::Inertial>>(derivs);
+        for (size_t storage_index = 0; storage_index < dt_field.size();
+             ++storage_index) {
+          const auto tensor_index = dt_field.get_tensor_index(storage_index);
+          for (size_t i = 0; i < Dim; ++i) {
+            dt_field[storage_index] +=
+                mesh_velocity.get(i) * d_field.get(prepend(tensor_index, i));
+          }
+        }
+      });
+}
+
+/*!
  * \brief Compute the RHS of the second-order CCZ4 formulation of Einstein's
  * equations \cite Dumbser2017okk with finite differencing.
  *
@@ -532,6 +569,13 @@ static void apply(
  * `Tags::PotentialGradients` are neither used nor evolved: their time
  * derivative is zero. The ghost data must include those of the external
  * boundaries (see `Ccz4::fd::BoundaryConditionGhostData`).
+ *
+ * On a moving mesh (a grid-to-inertial map that is not the identity) the
+ * right-hand side is the grid-time rate: after the inertial right-hand side
+ * is assembled, `add_mesh_velocity_transport` adds \f$v^i\partial_iY\f$ with
+ * the mesh velocity evaluated exactly from the map at the subcell grid
+ * coordinates and stage time, and the inertial derivatives computed above
+ * (whose second derivatives use the inverse Hessian of the moving map).
  */
 struct SoTimeDerivative {
   template <typename DbTagsList>
@@ -731,6 +775,18 @@ struct SoTimeDerivative {
     // variables
     using dt_variables_tag = db::add_tag_prefix<::Tags::dt, evolved_vars_tag>;
 
+    // The mesh velocity at the subcell points, from the map at the stage time.
+    const auto& grid_to_inertial_map =
+        db::get<::domain::CoordinateMaps::Tags::CoordinateMap<Dim, Frame::Grid,
+                                                              Frame::Inertial>>(
+            *box);
+    std::optional<tnsr::I<DataVector, Dim>> mesh_velocity{};
+    if (not grid_to_inertial_map.is_identity()) {
+      mesh_velocity =
+          std::get<3>(grid_to_inertial_map.coords_frame_velocity_jacobians(
+              subcell_grid_coords, time, functions_of_time));
+    }
+
     db::mutate<dt_variables_tag>(
         [&](const auto dt_vars_ptr) {
           // resize here
@@ -883,6 +939,11 @@ struct SoTimeDerivative {
               shifting_shift, evolve_lapse_and_shift);
 
           // The stored gradients are not evolved.
+          if (mesh_velocity.has_value()) {
+            add_mesh_velocity_transport(dt_vars_ptr, *mesh_velocity,
+                                        cell_centered_Ccz4_derivs);
+          }
+
           for (auto& component :
                get<::Tags::dt<Tags::PotentialGradients>>(*dt_vars_ptr)) {
             component = 0.0;

@@ -3,7 +3,13 @@
 
 #include "Framework/TestingFramework.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
+#include <memory>
+#include <optional>
+#include <string>
+#include <unordered_map>
 #include <utility>
 
 #include "DataStructures/DataBox/PrefixHelpers.hpp"
@@ -18,7 +24,11 @@
 #include "Domain/CoordinateMaps/Identity.hpp"
 #include "Domain/CoordinateMaps/ProductMaps.hpp"
 #include "Domain/CoordinateMaps/ProductMaps.tpp"
+#include "Domain/CoordinateMaps/Tags.hpp"
+#include "Domain/CoordinateMaps/TimeDependent/RotScaleTrans.hpp"
 #include "Domain/ElementMap.hpp"
+#include "Domain/FunctionsOfTime/PiecewisePolynomial.hpp"
+#include "Domain/FunctionsOfTime/QuaternionFunctionOfTime.hpp"
 #include "Domain/FunctionsOfTime/Tags.hpp"
 #include "Domain/Structure/Direction.hpp"
 #include "Domain/Structure/DirectionalIdMap.hpp"
@@ -54,6 +64,7 @@
 #include "Time/Tags/Time.hpp"
 #include "Utilities/Functional.hpp"
 #include "Utilities/Gsl.hpp"
+#include "Utilities/StdArrayHelpers.hpp"
 #include "Utilities/TMPL.hpp"
 
 namespace Ccz4::fd {
@@ -61,6 +72,113 @@ namespace {
 
 using Affine = domain::CoordinateMaps::Affine;
 using Affine3D = domain::CoordinateMaps::ProductOf3Maps<Affine, Affine, Affine>;
+
+std::unique_ptr<domain::CoordinateMapBase<Frame::Grid, Frame::Inertial, 3>>
+identity_grid_to_inertial_map() {
+  return domain::make_coordinate_map_base<Frame::Grid, Frame::Inertial>(
+      domain::CoordinateMaps::Identity<3>{});
+}
+
+// At the instant Q = I and a = 1 the rotating, expanding element has exactly
+// the same inertial coordinates, inverse Jacobian, Hessian and ghost values
+// as the static box. Its grid-time RHS differs by v . grad Y with the known
+// velocity v = a_dot X + omega x X.
+template <typename DbTagsList>
+void check_moving_transport(
+    const gsl::not_null<db::DataBox<DbTagsList>*> box,
+    const tnsr::I<DataVector, 3, Frame::Grid>& grid_coords,
+    const Mesh<3>& subcell_mesh,
+    const InverseJacobian<DataVector, 3, Frame::ElementLogical,
+                          Frame::Inertial>& inverse_jacobian,
+    const InverseHessian<DataVector, 3, Frame::ElementLogical, Frame::Inertial>&
+        inverse_hessian,
+    const double time) {
+  using dt_variables_tag =
+      db::add_tag_prefix<::Tags::dt, Ccz4::fd::System::variables_tag>;
+  const auto static_dt_vars = get<dt_variables_tag>(*box);
+  using RotScaleTrans = domain::CoordinateMaps::TimeDependent::RotScaleTrans<3>;
+  const RotScaleTrans rot_scale_trans{
+      std::pair<std::string, std::string>{"ExpansionA", "ExpansionB"},
+      "Rotation",
+      std::nullopt,
+      10.0,
+      20.0,
+      RotScaleTrans::BlockRegion::Inner};
+  std::unordered_map<std::string,
+                     std::unique_ptr<domain::FunctionsOfTime::FunctionOfTime>>
+      moving_functions_of_time{};
+  moving_functions_of_time["ExpansionA"] =
+      std::make_unique<domain::FunctionsOfTime::PiecewisePolynomial<2>>(
+          time, std::array<DataVector, 3>{{{1.0}, {0.3}, {0.1}}}, 10.0);
+  moving_functions_of_time["ExpansionB"] =
+      std::make_unique<domain::FunctionsOfTime::PiecewisePolynomial<2>>(
+          time, std::array<DataVector, 3>{{{1.0}, {0.0}, {0.0}}}, 10.0);
+  moving_functions_of_time["Rotation"] =
+      std::make_unique<domain::FunctionsOfTime::QuaternionFunctionOfTime<2>>(
+          time, std::array<DataVector, 1>{DataVector{{1.0, 0.0, 0.0, 0.0}}},
+          std::array<DataVector, 3>{
+              {{0.0, 0.0, 0.0}, {0.2, -0.5, 0.9}, {0.0, 0.0, 0.0}}},
+          10.0);
+  const auto& x = get<0>(grid_coords);
+  const auto& y = get<1>(grid_coords);
+  const auto& z = get<2>(grid_coords);
+  const std::array<DataVector, 3> velocity{{0.3 * x - 0.5 * z - 0.9 * y,
+                                            0.3 * y + 0.9 * x - 0.2 * z,
+                                            0.3 * z + 0.2 * y + 0.5 * x}};
+  db::mutate<domain::CoordinateMaps::Tags::CoordinateMap<3, Frame::Grid,
+                                                         Frame::Inertial>,
+             ::domain::Tags::FunctionsOfTime>(
+      [&rot_scale_trans, &moving_functions_of_time](
+          const auto map_ptr, const auto functions_of_time_ptr) {
+        *map_ptr =
+            domain::make_coordinate_map_base<Frame::Grid, Frame::Inertial>(
+                rot_scale_trans);
+        *functions_of_time_ptr = std::move(moving_functions_of_time);
+      },
+      box);
+  ::Ccz4::fd::SoTimeDerivative::apply(box);
+  // The inertial first derivatives the right-hand side uses.
+  using System = Ccz4::fd::System;
+  Variables<db::wrap_tags_in<::Tags::deriv, System::gradients_tags,
+                             tmpl::size_t<3>, Frame::Inertial>>
+      derivs{subcell_mesh.number_of_grid_points()};
+  Variables<
+      db::wrap_tags_in<::Tags::second_deriv, System::second_derivative_tags,
+                       tmpl::size_t<3>, Frame::Inertial>>
+      second_derivs{subcell_mesh.number_of_grid_points()};
+  ::Ccz4::fd::first_and_second_spacetime_derivatives(
+      make_not_null(&derivs), make_not_null(&second_derivs),
+      get<System::variables_tag>(*box),
+      get<evolution::dg::subcell::Tags::GhostDataForReconstruction<3>>(*box), 4,
+      subcell_mesh, inverse_jacobian, inverse_hessian);
+  const auto& moving_dt_vars = get<dt_variables_tag>(*box);
+  double largest_transport = 0.0;
+  tmpl::for_each<System::original_evolved_variables_tags>(
+      [&]<typename Tag>(tmpl::type_<Tag> /*meta*/) {
+        const std::string tag_name = db::tag_name<Tag>();
+        CAPTURE(tag_name);
+        const auto& moving = get<::Tags::dt<Tag>>(moving_dt_vars);
+        const auto& fixed = get<::Tags::dt<Tag>>(static_dt_vars);
+        const auto& d_field =
+            get<::Tags::deriv<Tag, tmpl::size_t<3>, Frame::Inertial>>(derivs);
+        for (size_t storage_index = 0; storage_index < moving.size();
+             ++storage_index) {
+          const auto index = moving.get_tensor_index(storage_index);
+          DataVector expected = fixed[storage_index];
+          for (size_t i = 0; i < 3; ++i) {
+            expected += gsl::at(velocity, i) * d_field.get(prepend(index, i));
+          }
+          largest_transport = std::max(
+              largest_transport, max(abs(expected - fixed[storage_index])));
+          CHECK_ITERABLE_APPROX(moving[storage_index], expected);
+        }
+      });
+  CHECK(largest_transport > 1.0e-3);
+  for (const auto& component :
+       get<::Tags::dt<Ccz4::fd::Tags::PotentialGradients>>(moving_dt_vars)) {
+    CHECK(max(abs(component)) == 0.0);
+  }
+}
 
 // Test second order CCZ4 in Minkowski spacetime
 void test_minkowski(const bool evolve_lapse_and_shift) {
@@ -163,7 +281,9 @@ void test_minkowski(const bool evolve_lapse_and_shift) {
       evolution::dg::subcell::Tags::GhostDataForReconstruction<SpatialDim>,
       evolution::dg::subcell::Tags::Coordinates<SpatialDim, Frame::Inertial>,
       evolution::dg::subcell::Tags::Coordinates<SpatialDim, Frame::Grid>,
-      ::Tags::Time, ::domain::Tags::FunctionsOfTime>>(
+      ::Tags::Time, ::domain::Tags::FunctionsOfTime,
+      domain::CoordinateMaps::Tags::CoordinateMap<SpatialDim, Frame::Grid,
+                                                  Frame::Inertial>>>(
       std::move(kappa_1_fn), std::move(kappa_2_fn), kappa_3,
       evolve_lapse_and_shift, element,
       std::unique_ptr<Ccz4::fd::Reconstructor>{
@@ -173,7 +293,8 @@ void test_minkowski(const bool evolve_lapse_and_shift) {
           subcell_mesh.number_of_grid_points()},
       subcell_mesh, cell_centered_logical_to_inertial_inv_jacobian,
       cell_centered_logical_to_inertial_inv_hessian, all_ghost_data, x,
-      grid_coords, time, std::move(functions_of_time));
+      grid_coords, time, std::move(functions_of_time),
+      identity_grid_to_inertial_map());
   // Check that all time derivatives are 0
   ::Ccz4::fd::SoTimeDerivative::apply(make_not_null(&box));
   const auto zero = DataVector(used_for_size.size(), 0.0);
@@ -317,7 +438,9 @@ void test_kerrschild(const bool evolve_lapse_and_shift) {
       evolution::dg::subcell::Tags::GhostDataForReconstruction<SpatialDim>,
       evolution::dg::subcell::Tags::Coordinates<SpatialDim, Frame::Inertial>,
       evolution::dg::subcell::Tags::Coordinates<SpatialDim, Frame::Grid>,
-      ::Tags::Time, ::domain::Tags::FunctionsOfTime>>(
+      ::Tags::Time, ::domain::Tags::FunctionsOfTime,
+      domain::CoordinateMaps::Tags::CoordinateMap<SpatialDim, Frame::Grid,
+                                                  Frame::Inertial>>>(
       std::move(kappa_1_fn), std::move(kappa_2_fn), kappa_3,
       evolve_lapse_and_shift, element,
       std::unique_ptr<Ccz4::fd::Reconstructor>{
@@ -327,7 +450,8 @@ void test_kerrschild(const bool evolve_lapse_and_shift) {
           subcell_mesh.number_of_grid_points()},
       subcell_mesh, cell_centered_logical_to_inertial_inv_jacobian,
       cell_centered_logical_to_inertial_inv_hessian, all_ghost_data, x,
-      grid_coords, time, std::move(functions_of_time));
+      grid_coords, time, std::move(functions_of_time),
+      identity_grid_to_inertial_map());
   // Check that all time derivatives are 0
   ::Ccz4::fd::SoTimeDerivative::apply(make_not_null(&box));
   const auto zero = DataVector(used_for_size.size(), 0.0);
@@ -369,6 +493,9 @@ void test_kerrschild(const bool evolve_lapse_and_shift) {
       get<::Tags::dt<::Ccz4::Tags::AuxiliaryShiftB<DataVector, SpatialDim>>>(
           box);
   CHECK_ITERABLE_CUSTOM_APPROX(dt_b_actual, dt_b_expected, custom_approx);
+  check_moving_transport(make_not_null(&box), grid_coords, subcell_mesh,
+                         cell_centered_logical_to_inertial_inv_jacobian,
+                         cell_centered_logical_to_inertial_inv_hessian, time);
 }
 
 // Test second-order CCZ4 in a GaugePlaneWave spacetime
@@ -500,7 +627,9 @@ void test_gauge_plane_wave(
       evolution::dg::subcell::Tags::GhostDataForReconstruction<SpatialDim>,
       evolution::dg::subcell::Tags::Coordinates<SpatialDim, Frame::Inertial>,
       evolution::dg::subcell::Tags::Coordinates<SpatialDim, Frame::Grid>,
-      ::Tags::Time, ::domain::Tags::FunctionsOfTime>>(
+      ::Tags::Time, ::domain::Tags::FunctionsOfTime,
+      domain::CoordinateMaps::Tags::CoordinateMap<SpatialDim, Frame::Grid,
+                                                  Frame::Inertial>>>(
       std::move(kappa_1_fn), std::move(kappa_2_fn), kappa_3,
       evolve_lapse_and_shift, element,
       std::unique_ptr<Ccz4::fd::Reconstructor>{
@@ -510,7 +639,8 @@ void test_gauge_plane_wave(
           subcell_mesh.number_of_grid_points()},
       subcell_mesh, cell_centered_logical_to_inertial_inv_jacobian,
       cell_centered_logical_to_inertial_inv_hessian, all_ghost_data, x,
-      grid_coords, time, std::move(functions_of_time));
+      grid_coords, time, std::move(functions_of_time),
+      identity_grid_to_inertial_map());
   // Check all time derivatives
   ::Ccz4::fd::SoTimeDerivative::apply(make_not_null(&box));
 
