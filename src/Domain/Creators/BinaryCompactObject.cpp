@@ -85,12 +85,14 @@ bool BinaryCompactObject<UseWorldtube>::Object::is_excised() const {
 template <bool UseWorldtube>
 BinaryCompactObject<UseWorldtube>::BinaryCompactObject(
     typename ObjectA::type object_A, typename ObjectB::type object_B,
-    std::array<double, 2> center_of_mass_offset, const double envelope_radius,
+    std::array<double, 2> center_of_mass_offset,
+    const typename EnvelopeRadius::type& envelope_radius,
     const double outer_radius, const double cube_scale,
     const typename InitialRefinement::type& initial_refinement,
     const typename InitialGridPoints::type& initial_number_of_grid_points,
     const bool use_equiangular_map,
-    const CoordinateMaps::Distribution radial_distribution_envelope,
+    const typename RadialDistributionEnvelope::type&
+        radial_distribution_envelope,
     const std::vector<double>& radial_partitioning_outer_shell,
     const typename RadialDistributionOuterShell::type&
         radial_distribution_outer_shell,
@@ -103,10 +105,12 @@ BinaryCompactObject<UseWorldtube>::BinaryCompactObject(
     : object_A_(std::move(object_A)),
       object_B_(std::move(object_B)),
       center_of_mass_offset_(center_of_mass_offset),
-      envelope_radius_(envelope_radius),
+      envelope_radii_(
+          std::holds_alternative<double>(envelope_radius)
+              ? std::vector<double>{std::get<double>(envelope_radius)}
+              : std::get<std::vector<double>>(envelope_radius)),
       outer_radius_(outer_radius),
       use_equiangular_map_(use_equiangular_map),
-      radial_distribution_envelope_(radial_distribution_envelope),
       radial_partitioning_outer_shell_(radial_partitioning_outer_shell),
       outer_boundary_condition_(std::move(outer_boundary_condition)),
       x_coord_a_(
@@ -125,6 +129,11 @@ BinaryCompactObject<UseWorldtube>::BinaryCompactObject(
       opening_angle_(M_PI * opening_angle_in_degrees / 180.0),
       spherical_harmonics_in_wavezone_(spherical_harmonics_in_wavezone) {
   // Determination of parameters for domain construction:
+  if (not std::isfinite(opening_angle_in_degrees) or
+      opening_angle_in_degrees <= 0.0 or opening_angle_in_degrees >= 180.0) {
+    PARSE_ERROR(context,
+                "OpeningAngle must be strictly between 0 and 180 degrees.");
+  }
   const double tan_half_opening_angle = tan(0.5 * opening_angle_);
   translation_ = 0.5 * (x_coord_a_ + x_coord_b_);
   length_inner_cube_ = cube_scale * (x_coord_a_ - x_coord_b_);
@@ -134,8 +143,24 @@ BinaryCompactObject<UseWorldtube>::BinaryCompactObject(
         "The cube length should be greater than or equal to the initial "
         "separation between the two objects.");
   }
-  length_outer_cube_ =
-      2.0 * envelope_radius_ / sqrt(2.0 + square(tan_half_opening_angle));
+  if (envelope_radii_.empty()) {
+    PARSE_ERROR(context, "Specify at least one envelope radius.");
+  }
+  for (size_t layer = 0; layer < envelope_radii_.size(); ++layer) {
+    if (not std::isfinite(envelope_radii_[layer])) {
+      PARSE_ERROR(context, "The outer radius of envelope layer "
+                               << layer << " must be finite, but is "
+                               << envelope_radii_[layer] << ".");
+    }
+    if (layer > 0 and envelope_radii_[layer] <= envelope_radii_[layer - 1]) {
+      PARSE_ERROR(context, "Envelope radius "
+                               << envelope_radii_[layer] << " at layer "
+                               << layer << " must exceed the preceding radius "
+                               << envelope_radii_[layer - 1] << ".");
+    }
+  }
+  length_outer_cube_ = 2.0 * envelope_radii_.front() /
+                       sqrt(2.0 + square(tan_half_opening_angle));
 
   // We chose to handle potential roundoff differences here by using equal
   // within roundoff instead of exact equality because the wedge map expects
@@ -150,11 +175,11 @@ BinaryCompactObject<UseWorldtube>::BinaryCompactObject(
         x_coord_b_ - (x_coord_a_ + x_coord_b_ - length_inner_cube_) * 0.5;
   }
 
-  set_shell_distribution(make_not_null(&number_of_outer_shells_),
-                         make_not_null(&radial_distribution_outer_shell_),
-                         radial_partitioning_outer_shell_,
-                         radial_distribution_outer_shell, envelope_radius_,
-                         outer_radius_, "envelope", "outer", context);
+  set_shell_distribution(
+      make_not_null(&number_of_outer_shells_),
+      make_not_null(&radial_distribution_outer_shell_),
+      radial_partitioning_outer_shell_, radial_distribution_outer_shell,
+      envelope_radii_.back(), outer_radius_, "envelope", "outer", context);
 
   // Build the set of spherical-harmonic outer-shell block names so the
   // validation loops below can distinguish spherical-harmonic blocks from
@@ -259,28 +284,6 @@ BinaryCompactObject<UseWorldtube>::BinaryCompactObject(
     }
   }
 
-  // Calculate number of blocks
-  // Object cubes and shells have 6 blocks each, for a total for 24 blocks.
-  // The envelope has 10 blocks. Each outer shell has 10 blocks in the standard
-  // wedge basis, or 1 block in the spherical-harmonic basis.
-  number_of_blocks_ = 34 + (spherical_harmonics_in_wavezone_ ? 1 : 10) *
-                               number_of_outer_shells_;
-  // For each object whose interior is not excised, add 1 block
-  if ((not use_single_block_a_) and (not is_excised_a_)) {
-    number_of_blocks_++;
-  }
-  if ((not use_single_block_b_) and (not is_excised_b_)) {
-    number_of_blocks_++;
-  }
-
-  // For each of the object replaced by a single block, remove (12-1)=11
-  if (use_single_block_a_) {
-    number_of_blocks_ -= 11;
-  }
-  if (use_single_block_b_) {
-    number_of_blocks_ -= 11;
-  }
-
   if (x_coord_a_ <= 0.0) {
     PARSE_ERROR(
         context,
@@ -291,13 +294,61 @@ BinaryCompactObject<UseWorldtube>::BinaryCompactObject(
         context,
         "The x-coordinate of ObjectB's center is expected to be negative.");
   }
-  if (envelope_radius_ <= length_inner_cube_ * sqrt(3.0)) {
+  if (envelope_radii_.front() <= length_inner_cube_ * sqrt(3.0)) {
     const double suggested_value = 2.0 * length_inner_cube_ * sqrt(3.0);
     PARSE_ERROR(
         context,
         "The radius for the enveloping cube is too small! The Frustums will be "
-        "malformed. A recommended radius is:\n"
+        "malformed. The outer radius of envelope layer 0 is "
+            << envelope_radii_.front() << ". A recommended radius is:\n"
             << suggested_value);
+  }
+  // Each frustum's outer plane must lie beyond its inner plane. The
+  // rectangular box that defines the outer planes is stretched along x.
+  const double outer_half_width = 0.5 * length_outer_cube_;
+  if (std::abs(translation_) + length_inner_cube_ >=
+          tan_half_opening_angle * outer_half_width or
+      std::max(std::abs(center_of_mass_offset_[0]),
+               std::abs(center_of_mass_offset_[1])) +
+              0.5 * length_inner_cube_ >=
+          outer_half_width) {
+    PARSE_ERROR(context,
+                "The first envelope radius "
+                    << envelope_radii_.front()
+                    << " is too small for OpeningAngle "
+                    << opening_angle_in_degrees
+                    << " degrees and the positions of the inner cubes.");
+  }
+  if (const auto* distribution = std::get_if<CoordinateMaps::Distribution>(
+          &radial_distribution_envelope)) {
+    radial_distribution_envelope_.assign(envelope_radii_.size(), *distribution);
+  } else {
+    radial_distribution_envelope_ =
+        std::get<std::vector<CoordinateMaps::Distribution>>(
+            radial_distribution_envelope);
+  }
+  if (radial_distribution_envelope_.size() != envelope_radii_.size()) {
+    PARSE_ERROR(context, "Envelope.RadialDistribution has "
+                             << radial_distribution_envelope_.size()
+                             << " entries for " << envelope_radii_.size()
+                             << " envelope layers.");
+  }
+  for (size_t layer = 0; layer < envelope_radii_.size(); ++layer) {
+    // The first layer consists of Frustums, the others of spherical Wedges
+    using Distribution = CoordinateMaps::Distribution;
+    const Distribution distribution = radial_distribution_envelope_[layer];
+    if (not(distribution == Distribution::Linear or
+            distribution == Distribution::Logarithmic or
+            distribution == (layer == 0 ? Distribution::Projective
+                                        : Distribution::Inverse))) {
+      PARSE_ERROR(context,
+                  "The radial distribution "
+                      << distribution << " of envelope layer " << layer
+                      << " is not supported. The first layer (Frustums) "
+                         "supports Linear, Logarithmic and Projective, the "
+                         "other layers (spherical Wedges) support Linear, "
+                         "Logarithmic and Inverse.");
+    }
   }
   // The following options are irrelevant if the inner regions are covered
   // with simple blocks, so we only check them if object_A_ uses the first
@@ -388,9 +439,12 @@ BinaryCompactObject<UseWorldtube>::BinaryCompactObject(
                 "CartesianCubeAtX for the Object without an excised interior.");
   }
 
-  if (envelope_radius_ >= outer_radius_) {
+  if (envelope_radii_.back() >= outer_radius_) {
     PARSE_ERROR(context,
-                "The outer radius must be larger than the envelope radius.");
+                "The outer radius must be larger than the envelope radius. The "
+                "outermost envelope radius is "
+                    << envelope_radii_.back() << " and the outer radius is "
+                    << outer_radius_ << ".");
   }
   using domain::BoundaryConditions::is_periodic;
   if (is_periodic(outer_boundary_condition_) or
@@ -449,26 +503,32 @@ BinaryCompactObject<UseWorldtube>::BinaryCompactObject(
       }
     }
   };
-  // Finding the first block of outer shell
-  first_outer_shell_block_ = 0;
   if (use_single_block_a_) {
     block_names_.emplace_back("ObjectA");
-    first_outer_shell_block_ += 1;
   } else {
     add_object_region("ObjectA", "Shell");  // 6 blocks
     add_object_region("ObjectA", "Cube");   // 6 blocks
-    first_outer_shell_block_ += 12;
   }
   if (use_single_block_b_) {
     block_names_.emplace_back("ObjectB");
-    first_outer_shell_block_ += 1;
   } else {
     add_object_region("ObjectB", "Shell");  // 6 blocks
     add_object_region("ObjectB", "Cube");   // 6 blocks
-    first_outer_shell_block_ += 12;
   }
   add_outer_region("Envelope");  // 10 blocks
-  first_outer_shell_block_ += 10;
+  if (std::holds_alternative<std::vector<double>>(envelope_radius)) {
+    // The list syntax exposes the first layer as a group of its own, adds the
+    // further layers, and collects all layers in the group "Envelope".
+    block_groups_["EnvelopBlock0"] = block_groups_["Envelope"];
+    for (size_t layer = 1; layer < envelope_radii_.size(); ++layer) {
+      const std::string layer_name = "EnvelopBlock" + std::to_string(layer);
+      add_outer_region(layer_name);  // 10 blocks
+      block_groups_["Envelope"].insert(block_groups_[layer_name].begin(),
+                                       block_groups_[layer_name].end());
+    }
+  }
+  // The outer shell follows the objects and all envelope layers
+  first_outer_shell_block_ = block_names_.size();
   if (spherical_harmonics_in_wavezone_) {
     for (size_t shell = 0; shell < number_of_outer_shells_; shell++) {
       // spherical harmonic wavezone: 1 block per shell, named e.g.
@@ -498,11 +558,6 @@ BinaryCompactObject<UseWorldtube>::BinaryCompactObject(
   if ((not use_single_block_b_) and (not is_excised_b_)) {
     add_object_interior("ObjectB");  // 1 block
   }
-
-  ASSERT(block_names_.size() == number_of_blocks_,
-         "Number of block names (" << block_names_.size()
-                                   << ") doesn't match number of blocks ("
-                                   << number_of_blocks_ << ").");
 
   // Expand initial refinement and number of grid points over all blocks
   const ExpandOverBlocks<std::array<size_t, 3>> expand_over_blocks{
@@ -659,7 +714,7 @@ BinaryCompactObject<UseWorldtube>::BinaryCompactObject(
         std::array{translation_, center_of_mass_offset[0],
                    center_of_mass_offset[1]},
         radii_A, radii_B, not is_excised_a_, not is_excised_b_,
-        envelope_radius_, outer_radius_);
+        envelope_radii_.back(), outer_radius_);
   }
 }
 
@@ -823,8 +878,8 @@ Domain<3> BinaryCompactObject<UseWorldtube>::create_domain() const {
       use_equiangular_map_ and not use_single_block_a_ and
           not use_single_block_b_,
       {{-translation_, -center_of_mass_offset_[0], -center_of_mass_offset_[1]}},
-      radial_distribution_envelope_,
-      radial_distribution_envelope_ ==
+      radial_distribution_envelope_.front(),
+      radial_distribution_envelope_.front() ==
               domain::CoordinateMaps::Distribution::Projective
           ? std::optional<double>(length_inner_cube_ / length_outer_cube_)
           : std::optional<double>(-(length_outer_cube_ + length_inner_cube_) /
@@ -833,15 +888,30 @@ Domain<3> BinaryCompactObject<UseWorldtube>::create_domain() const {
   std::move(maps_frustums.begin(), maps_frustums.end(),
             std::back_inserter(maps));
 
+  const auto append_spherical_wedges =
+      [&](const double inner_radius, const double outer_radius,
+          const std::vector<double>& partitions,
+          const std::vector<CoordinateMaps::Distribution>& distributions) {
+        Maps wedges =
+            domain::make_vector_coordinate_map_base<Frame::BlockLogical,
+                                                    Frame::Inertial, 3>(
+                sph_wedge_coordinate_maps(inner_radius, outer_radius, 1.0, 1.0,
+                                          use_equiangular_map_, std::nullopt,
+                                          true, partitions, distributions,
+                                          ShellWedges::All, opening_angle_));
+        std::move(wedges.begin(), wedges.end(), std::back_inserter(maps));
+      };
+  if (envelope_radii_.size() > 1) {
+    append_spherical_wedges(
+        envelope_radii_.front(), envelope_radii_.back(),
+        {std::next(envelope_radii_.begin()), std::prev(envelope_radii_.end())},
+        {std::next(radial_distribution_envelope_.begin()),
+         radial_distribution_envelope_.end()});
+  }
   if (not spherical_harmonics_in_wavezone_) {
-    // --- Outer spherical shell (10*num_outer_shells blocks) ---
-    Maps maps_outer_shell = domain::make_vector_coordinate_map_base<
-        Frame::BlockLogical, Frame::Inertial, 3>(sph_wedge_coordinate_maps(
-        envelope_radius_, outer_radius_, 1.0, 1.0, use_equiangular_map_,
-        std::nullopt, true, radial_partitioning_outer_shell_,
-        radial_distribution_outer_shell_, ShellWedges::All, opening_angle_));
-    std::move(maps_outer_shell.begin(), maps_outer_shell.end(),
-              std::back_inserter(maps));
+    append_spherical_wedges(envelope_radii_.back(), outer_radius_,
+                            radial_partitioning_outer_shell_,
+                            radial_distribution_outer_shell_);
   }
 
   // --- (Optional) object centers (0 to 2 blocks) ---
@@ -943,6 +1013,12 @@ Domain<3> BinaryCompactObject<UseWorldtube>::create_domain() const {
     }
   }
 
+  const size_t number_of_blocks = block_names_.size();
+  ASSERT(
+      maps.size() + (spherical_harmonics_in_wavezone_ ? number_of_outer_shells_
+                                                      : 0) ==
+          number_of_blocks,
+      "Block maps and names disagree on the domain layout.");
   // Construct domain
   Domain<3> domain;
   if (spherical_harmonics_in_wavezone_) {
@@ -950,8 +1026,8 @@ Domain<3> BinaryCompactObject<UseWorldtube>::create_domain() const {
     //
     // `maps` at this point contains the inner (non-spherical harmonic) maps in
     // order:
-    //   [objA (1 or 12 blocks), objB (1 or 12 blocks), envelope (10 blocks),
-    //    interior cubes (0-2 blocks)]
+    //   [objA (1 or 12 blocks), objB (1 or 12 blocks), envelope (10 blocks per
+    //    layer), interior cubes (0-2 blocks)]
     // Total = first_outer_shell_block_ + n_interior_cubes entries.
     //
     // We determine auto-topology neighbors for these inner maps, then re-index
@@ -987,28 +1063,29 @@ Domain<3> BinaryCompactObject<UseWorldtube>::create_domain() const {
       direction_and_neighbors = std::move(updated);
     }
 
-    // Connect the 10 envelope blocks' upper_zeta faces to the first spherical
-    // harmonic shell.
-    const size_t first_envelope = first_outer_shell_block_ - 10;
-    // Orientation between the spherical harmonic shell (lower_xi) and envelope
-    // frustums (upper_zeta). Shell's xi = frustum's zeta (radial); angular axes
-    // use self() (no rotation).
-    const OrientationMap<3> shell_to_frustum{
+    // Connect the upper_zeta faces of the 10 blocks of the outermost envelope
+    // layer to the first spherical harmonic shell.
+    const size_t first_outermost_envelope_block = first_outer_shell_block_ - 10;
+    // Orientation between the spherical harmonic shell (lower_xi) and the
+    // outermost envelope blocks (upper_zeta). Shell's xi = envelope block's
+    // zeta (radial); angular axes use self() (no rotation).
+    const OrientationMap<3> shell_to_envelope{
         {{Direction<3>::upper_zeta(), Direction<3>::self(),
           Direction<3>::self()}}};
-    const auto frustum_to_shell = shell_to_frustum.inverse_map();
+    const auto envelope_to_shell = shell_to_envelope.inverse_map();
     const auto aligned = OrientationMap<3>::create_aligned();
-    for (size_t j = first_envelope; j < first_outer_shell_block_; ++j) {
+    for (size_t j = first_outermost_envelope_block;
+         j < first_outer_shell_block_; ++j) {
       inner_neighbors[j].emplace(
           Direction<3>::upper_zeta(),
           BlockNeighbors<3>{{first_outer_shell_block_},
-                            {{first_outer_shell_block_, frustum_to_shell}},
+                            {{first_outer_shell_block_, envelope_to_shell}},
                             false});
     }
 
     // Build blocks in final order.
     std::vector<Block<3>> blocks;
-    blocks.reserve(number_of_blocks_);
+    blocks.reserve(number_of_blocks);
 
     // (a) Inner blocks before spherical harmonic shells.
     for (size_t j = 0; j < first_outer_shell_block_; ++j) {
@@ -1020,7 +1097,7 @@ Domain<3> BinaryCompactObject<UseWorldtube>::create_domain() const {
     for (size_t shell = 0; shell < number_of_outer_shells_; ++shell) {
       const size_t block_id = first_outer_shell_block_ + shell;
       const double r_in = shell == 0
-                              ? envelope_radius_
+                              ? envelope_radii_.back()
                               : radial_partitioning_outer_shell_[shell - 1];
       const double r_out = shell < number_of_outer_shells_ - 1
                                ? radial_partitioning_outer_shell_[shell]
@@ -1036,12 +1113,14 @@ Domain<3> BinaryCompactObject<UseWorldtube>::create_domain() const {
               CoordinateMaps::SphericalToCartesianPfaffian{});
       DirectionMap<3, BlockNeighbors<3>> shell_neighbors;
       if (shell == 0) {
-        // lower_xi -> all 10 envelope blocks (non-conforming, multi-neighbor).
+        // lower_xi -> the 10 blocks of the outermost envelope layer
+        // (non-conforming, multi-neighbor).
         std::unordered_set<size_t> envelope_ids;
         std::unordered_map<size_t, OrientationMap<3>> envelope_orientations;
-        for (size_t j = first_envelope; j < first_outer_shell_block_; ++j) {
+        for (size_t j = first_outermost_envelope_block;
+             j < first_outer_shell_block_; ++j) {
           envelope_ids.insert(j);
-          envelope_orientations.emplace(j, shell_to_frustum);
+          envelope_orientations.emplace(j, shell_to_envelope);
         }
         shell_neighbors.emplace(
             Direction<3>::lower_xi(),
@@ -1085,13 +1164,13 @@ Domain<3> BinaryCompactObject<UseWorldtube>::create_domain() const {
     // appropriate block maps for the specific frames
     std::vector<std::unique_ptr<
         domain::CoordinateMapBase<Frame::Grid, Frame::Inertial, 3>>>
-        grid_to_inertial_block_maps{number_of_blocks_};
+        grid_to_inertial_block_maps{number_of_blocks};
     std::vector<std::unique_ptr<
         domain::CoordinateMapBase<Frame::Grid, Frame::Distorted, 3>>>
-        grid_to_distorted_block_maps{number_of_blocks_};
+        grid_to_distorted_block_maps{number_of_blocks};
     std::vector<std::unique_ptr<
         domain::CoordinateMapBase<Frame::Distorted, Frame::Inertial, 3>>>
-        distorted_to_inertial_block_maps{number_of_blocks_};
+        distorted_to_inertial_block_maps{number_of_blocks};
 
     // Some maps (e.g. expansion, rotation) are applied to all blocks,
     // while other maps (e.g. size) are only applied to some blocks. Also, some
@@ -1103,7 +1182,7 @@ Domain<3> BinaryCompactObject<UseWorldtube>::create_domain() const {
     // Single blocks are added after the outer shell if an object's interior is
     // not excised, so to find the final outer shell block, subtract the single
     // blocks that may have been added.
-    size_t final_block_outer_shell = number_of_blocks_ - 1;
+    size_t final_block_outer_shell = number_of_blocks - 1;
     if ((not use_single_block_a_) and (not is_excised_a_)) {
       --final_block_outer_shell;
     }
@@ -1120,8 +1199,8 @@ Domain<3> BinaryCompactObject<UseWorldtube>::create_domain() const {
         time_dependent_options_
             ->grid_to_inertial_map<domain::ObjectLabel::None>(std::nullopt,
                                                               false);
-    if (final_block_outer_shell < number_of_blocks_ - 1) {
-      grid_to_inertial_block_maps[number_of_blocks_ - 1] =
+    if (final_block_outer_shell < number_of_blocks - 1) {
+      grid_to_inertial_block_maps[number_of_blocks - 1] =
           time_dependent_options_
               ->grid_to_inertial_map<domain::ObjectLabel::None>(std::nullopt,
                                                                 true);
@@ -1136,14 +1215,14 @@ Domain<3> BinaryCompactObject<UseWorldtube>::create_domain() const {
     // be evaluated at the center. This allows the center of the
     // excisions/horizons to be mapped properly to the inertial frame.
     if (is_excised_a_ and
-        grid_to_inertial_block_maps[number_of_blocks_ - 1] != nullptr) {
+        grid_to_inertial_block_maps[number_of_blocks - 1] != nullptr) {
       domain.inject_time_dependent_map_for_excision_sphere(
           "ExcisionSphereA",
           time_dependent_options_->grid_to_inertial_map<domain::ObjectLabel::A>(
               {0}, true, true));
     }
     if (is_excised_b_ and
-        grid_to_inertial_block_maps[number_of_blocks_ - 1] != nullptr) {
+        grid_to_inertial_block_maps[number_of_blocks - 1] != nullptr) {
       domain.inject_time_dependent_map_for_excision_sphere(
           "ExcisionSphereB",
           time_dependent_options_->grid_to_inertial_map<domain::ObjectLabel::B>(
@@ -1162,7 +1241,7 @@ Domain<3> BinaryCompactObject<UseWorldtube>::create_domain() const {
     // exists in that block. Therefore we just pass the relative block number to
     // the time_dependent_options_ functions. The remaining blocks only get the
     // grid to inertial map.
-    for (size_t block = 0; block < number_of_blocks_ - 1; ++block) {
+    for (size_t block = 0; block < number_of_blocks - 1; ++block) {
       if ((not use_single_block_a_) and block < first_block_object_B) {
         const size_t block_for_distorted_frame = block;
         grid_to_inertial_block_maps[block] =
@@ -1195,13 +1274,11 @@ Domain<3> BinaryCompactObject<UseWorldtube>::create_domain() const {
         // check if block is less than outer shell block for rigid
         // expansion/translation, but no distorted map
       } else if (block < first_outer_shell_block_ and
-                 grid_to_inertial_block_maps[number_of_blocks_ - 1] !=
-                     nullptr) {
+                 grid_to_inertial_block_maps[number_of_blocks - 1] != nullptr) {
         grid_to_inertial_block_maps[block] =
             grid_to_inertial_block_maps[final_block_envelope]->get_clone();
       } else if (block > final_block_outer_shell and
-                 grid_to_inertial_block_maps[number_of_blocks_ - 1] !=
-                     nullptr) {
+                 grid_to_inertial_block_maps[number_of_blocks - 1] != nullptr) {
         // the inner cube blocks are after outershell and we want to copy the
         // corresponding object blocks.
         if ((not use_single_block_a_) and (not is_excised_a_)) {
@@ -1212,15 +1289,14 @@ Domain<3> BinaryCompactObject<UseWorldtube>::create_domain() const {
           grid_to_inertial_block_maps[block] =
               grid_to_inertial_block_maps[first_block_object_B]->get_clone();
         }
-      } else if (grid_to_inertial_block_maps[number_of_blocks_ - 1] !=
-                 nullptr) {
+      } else if (grid_to_inertial_block_maps[number_of_blocks - 1] != nullptr) {
         // No distorted frame
         grid_to_inertial_block_maps[block] =
             grid_to_inertial_block_maps[final_block_outer_shell]->get_clone();
       }
     }
     // Finally, inject the time dependent maps into the corresponding blocks
-    for (size_t block = 0; block < number_of_blocks_; ++block) {
+    for (size_t block = 0; block < number_of_blocks; ++block) {
       if (grid_to_inertial_block_maps[block] == nullptr) {
         continue;
       }
@@ -1242,7 +1318,7 @@ BinaryCompactObject<UseWorldtube>::external_boundary_conditions() const {
   }
   std::vector<DirectionMap<
       3, std::unique_ptr<domain::BoundaryConditions::BoundaryCondition>>>
-      boundary_conditions{number_of_blocks_};
+      boundary_conditions{block_names_.size()};
   // Excision surfaces
   for (size_t i = 0; i < 6; ++i) {
     // Block 0 - 5 wrap excision surface A
@@ -1270,10 +1346,7 @@ BinaryCompactObject<UseWorldtube>::external_boundary_conditions() const {
         outer_boundary_condition_->get_clone();
   } else {
     const size_t offset_outer_blocks =
-        ((use_single_block_a_ and use_single_block_b_)
-             ? 12
-             : ((use_single_block_a_ or use_single_block_b_) ? 23 : 34)) +
-        10 * (number_of_outer_shells_ - 1);
+        first_outer_shell_block_ + 10 * (number_of_outer_shells_ - 1);
     for (size_t i = 0; i < 10; ++i) {
       boundary_conditions[i + offset_outer_blocks][Direction<3>::upper_zeta()] =
           outer_boundary_condition_->get_clone();

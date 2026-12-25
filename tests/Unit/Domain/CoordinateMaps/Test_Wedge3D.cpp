@@ -8,6 +8,7 @@
 #include <optional>
 #include <random>
 
+#include "DataStructures/Tensor/EagerMath/Determinant.hpp"
 #include "DataStructures/Tensor/EagerMath/Magnitude.hpp"
 #include "DataStructures/Tensor/Identity.hpp"
 #include "DataStructures/Tensor/Tensor.hpp"
@@ -20,6 +21,7 @@
 #include "Helpers/Domain/CoordinateMaps/TestMapHelpers.hpp"
 #include "Utilities/CartesianProduct.hpp"
 #include "Utilities/ErrorHandling/Error.hpp"
+#include "Utilities/Gsl.hpp"
 #include "Utilities/MakeArray.hpp"
 #include "Utilities/StdArrayHelpers.hpp"
 #include "Utilities/TypeTraits.hpp"
@@ -734,6 +736,58 @@ void test_wedge3d_large_radius() {
   }
 }
 
+// Fully spherical equidistant wedges with opening angles other than pi/2, as
+// used for the side half wedges and the complementary endcaps of the
+// BinaryCompactObject envelope and outer shell.
+void test_wedge3d_equidistant_opening_angles() {
+  INFO("Wedge3d equidistant opening angles");
+  using Halves = Wedge3D::WedgeHalves;
+  for (const auto halves :
+       {Halves::LowerOnly, Halves::UpperOnly, Halves::Both}) {
+    CAPTURE(halves);
+    const double opening = 105.0 * M_PI / 180.0;
+    const bool is_half = halves != Halves::Both;
+    const std::array angles =
+        is_half ? std::array{opening, M_PI_2} : make_array<2>(M_PI - opening);
+    const Wedge3D wedge{1.5,
+                        4.0,
+                        1.0,
+                        1.0,
+                        OrientationMap<3>::create_aligned(),
+                        false,
+                        halves,
+                        CoordinateMaps::Distribution::Linear,
+                        angles,
+                        is_half};
+    test_suite_for_map_on_unit_cube(wedge);
+    // Check the physical edge directions and an interior ray of each face.
+    const double shift = halves == Halves::UpperOnly ? 1.0 : -1.0;
+    for (const double xi : {-1.0, 0.25, 1.0}) {
+      const double u = is_half ? 0.5 * (xi + shift) : xi;
+      for (const double eta : {-1.0, 0.4, 1.0}) {
+        const auto x = wedge(std::array{xi, eta, 1.0});
+        CHECK(x[0] / x[2] == approx(tan(0.5 * angles[0]) * u));
+        CHECK(x[1] / x[2] == approx(tan(0.5 * angles[1]) * eta));
+        CHECK(magnitude(x) == approx(4.0));
+      }
+    }
+    const std::array point{0.25, -0.4, 0.15};
+    CHECK(get(determinant(wedge.jacobian(point))) > 0.0);
+#ifdef SPECTRE_AUTODIFF
+    const auto map =
+        domain::make_coordinate_map<Frame::BlockLogical, Frame::Grid>(wedge);
+    const tnsr::I<double, 3, Frame::BlockLogical> logical{point};
+    const auto hessian = map.inv_hessian(logical, map.inv_jacobian(logical));
+    const double z = wedge(point)[2];
+    // xi is an affine function of x/z and eta is proportional to y/z.
+    CHECK(hessian.get(0, 0, 2) ==
+          approx(-(is_half ? 2.0 : 1.0) / (tan(0.5 * angles[0]) * z * z)));
+    CHECK(hessian.get(1, 1, 2) ==
+          approx(-1.0 / (tan(0.5 * angles[1]) * z * z)));
+#endif
+  }
+}
+
 void test_wedge3d_fail() {
   INFO("Wedge3d fail");
 
@@ -819,6 +873,7 @@ SPECTRE_TEST_CASE("Unit.Domain.CoordinateMaps.Wedge3D.Map", "[Domain][Unit]") {
   test_wedge3d_alignment();
   test_wedge3d_random_radii();
   test_wedge3d_large_radius();
+  test_wedge3d_equidistant_opening_angles();
   CHECK(not Wedge3D{}.is_identity());
 
 #ifdef SPECTRE_DEBUG
@@ -860,6 +915,14 @@ SPECTRE_TEST_CASE("Unit.Domain.CoordinateMaps.Wedge3D.Map", "[Domain][Unit]") {
       Catch::Matchers::ContainsSubstring(
           "If using opening angles other than pi/2, then the "
           "equiangular map option must be turned on."));
+  CHECK_THROWS_WITH(
+      Wedge3D(0.2, 4.0, 1.0, 1.0, OrientationMap<3>::create_aligned(), false,
+              Wedge3D::WedgeHalves::Both,
+              domain::CoordinateMaps::Distribution::Linear,
+              std::array<double, 2>{{M_PI, M_PI_2}}),
+      Catch::Matchers::ContainsSubstring(
+          "Equidistant wedge opening angles must lie strictly between 0 and "
+          "pi."));
 
   // offset wedge checks
   CHECK_THROWS_WITH(

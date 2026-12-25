@@ -527,6 +527,13 @@ struct WedgeCoordOrientation<3> {
  * determined by the other four `Wedge`s, as the six `Wedge`s must conforming
  * have gridpoint distributions at the $\xi = \pm1$, $\eta = \pm 1$ boundaries.
  *
+ * For a centered, fully spherical 3D wedge with equidistant coordinates,
+ * the scaled linear map above gives $\Xi(\xi)=\tan(\theta_O/2)\xi$ for
+ * $0<\theta_O<\pi$. With a right angle this is the identity. In the BCO
+ * domain each pair of side half wedges spans $\theta_O$, and each endcap
+ * spans $\pi-\theta_O$. Their common edges are projections of the same
+ * rectangular box edges.
+ *
  * ### Wedge with a Focal Offset
  * \image html FocalOffset.jpg "Wedges without and with a focal offset"
  *
@@ -845,8 +852,9 @@ class Wedge {
    * \param opening_angles Determines the angular size of the wedge. The default
    * value is $\pi/2$, which corresponds to a wedge size of $\pi/2$. For this
    * setting, four Wedges can be put together to cover $2\pi$ in angle along a
-   * great circle. This option is meant to be used with the equiangular map
-   * option turned on.
+   * great circle. Without the equiangular map option, opening angles other
+   * than $\pi/2$ are only supported for fully spherical 3D Wedges with each
+   * opening angle strictly between $0$ and $\pi$.
    * \param with_adapted_equiangular_map Determines whether to adapt the
    * point distribution in the wedge to match its physical angular size. When
    * `true`, angular distances are proportional to logical distances. Note
@@ -984,8 +992,10 @@ class Wedge {
    * (when `with_equiangular_map_ == false`) of the logical coordinates is
    *
    * \f{align*}{
-   *   \Xi(\xi) = \xi.
+   *   \Xi(\xi) = \tan{(\theta_O/2)}\xi,
    * \f}
+   *
+   * which is evaluated as exactly $\Xi(\xi) = \xi$ for $\theta_O = \pi/2$.
    *
    * The **equiangular** reparametrization
    * (when `with_equiangular_map_ == true`) of the logical coordinates is

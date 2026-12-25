@@ -64,6 +64,12 @@ void run_shared_asserts(const double radius_inner,
       "the determinant of the discrete rotation is positive. This is to "
       "preserve handedness of the coordinates.");
 }
+
+// Slope of the equidistant cap coordinate for an opening angle. A right angle
+// keeps the exact unit slope of the identity parameterization.
+double equidistant_cap_slope(const double opening_angle) {
+  return opening_angle == M_PI_2 ? 1.0 : tan(0.5 * opening_angle);
+}
 }  // namespace
 
 template <size_t Dim>
@@ -93,10 +99,18 @@ Wedge<Dim>::Wedge(const double radius_inner, const double radius_outer,
   run_shared_asserts(radius_inner_, radius_outer_, sphericity_inner_,
                      sphericity_outer_, radial_distribution_,
                      orientation_of_wedge_, focal_offset_);
-  ASSERT(opening_angles_ != make_array<Dim - 1>(M_PI_2) ? with_equiangular_map
-                                                        : true,
-         "If using opening angles other than pi/2, then the "
-         "equiangular map option must be turned on.");
+  if (not with_equiangular_map and
+      opening_angles != make_array<Dim - 1>(M_PI_2)) {
+    ASSERT(
+        Dim == 3 and sphericity_inner == 1.0 and sphericity_outer == 1.0,
+        "For a 2D or partially spherical wedge: If using opening angles "
+        "other than pi/2, then the equiangular map option must be turned on.");
+    ASSERT(
+        alg::all_of(
+            opening_angles,
+            [](const double angle) { return angle > 0.0 and angle < M_PI; }),
+        "Equidistant wedge opening angles must lie strictly between 0 and pi.");
+  }
 
   if (radial_distribution_ == Distribution::Linear) {
     const double sqrt_dim = sqrt(double{Dim});
@@ -255,12 +269,16 @@ tt::remove_cvref_wrap_t<T> Wedge<Dim>::get_cap_angular_function(
   constexpr auto cap_index = static_cast<size_t>(not FuncIsXi);
   if (opening_angles_.has_value() and
       opening_angles_distribution_.has_value()) {
-    return with_equiangular_map_
-               ? tan(0.5 * opening_angles_.value()[cap_index]) *
-                     tan(0.5 * opening_angles_distribution_.value()[cap_index] *
-                         lowercase_xi_or_eta) /
-                     tan(0.5 * opening_angles_distribution_.value()[cap_index])
-               : lowercase_xi_or_eta;
+    if (with_equiangular_map_) {
+      return tan(0.5 * opening_angles_.value()[cap_index]) *
+             tan(0.5 * opening_angles_distribution_.value()[cap_index] *
+                 lowercase_xi_or_eta) /
+             tan(0.5 * opening_angles_distribution_.value()[cap_index]);
+    }
+    if (opening_angles_.value()[cap_index] == M_PI_2) {
+      return lowercase_xi_or_eta;
+    }
+    return tan(0.5 * opening_angles_.value()[cap_index]) * lowercase_xi_or_eta;
   } else {
     return with_equiangular_map_ ? tan(M_PI_4 * lowercase_xi_or_eta)
                                  : lowercase_xi_or_eta;
@@ -284,7 +302,9 @@ tt::remove_cvref_wrap_t<T> Wedge<Dim>::get_deriv_cap_angular_function(
                      square(cos(
                          0.5 * opening_angles_distribution_.value()[cap_index] *
                          lowercase_xi_or_eta))
-               : make_with_value<ReturnType>(lowercase_xi_or_eta, 1.0);
+               : make_with_value<ReturnType>(
+                     lowercase_xi_or_eta,
+                     equidistant_cap_slope(opening_angles_.value()[cap_index]));
   } else {
     return with_equiangular_map_
                ? M_PI_4 / square(cos(M_PI_4 * lowercase_xi_or_eta))
@@ -639,7 +659,7 @@ std::optional<std::array<double, Dim>> Wedge<Dim>::inverse(
                    atan(tan(0.5 * opening_angles_distribution_.value()[0]) /
                         tan(0.5 * opening_angles_.value()[0]) * cap[0]) /
                    opening_angles_distribution_.value()[0]
-             : cap[0];
+             : cap[0] / equidistant_cap_slope(opening_angles_.value()[0]);
   } else {
     xi = with_equiangular_map_ ? atan(1.0 * cap[0]) / M_PI_4 : cap[0];
   }
@@ -665,7 +685,7 @@ std::optional<std::array<double, Dim>> Wedge<Dim>::inverse(
                     atan(tan(0.5 * opening_angles_distribution_.value()[1]) /
                          tan(0.5 * opening_angles_.value()[1]) * cap[1]) /
                     opening_angles_distribution_.value()[1]
-              : cap[1];
+              : cap[1] / equidistant_cap_slope(opening_angles_.value()[1]);
     } else {
       logical_coords[azimuth_coord] =
           with_equiangular_map_ ? atan(1.0 * cap[1]) / M_PI_4 : cap[1];

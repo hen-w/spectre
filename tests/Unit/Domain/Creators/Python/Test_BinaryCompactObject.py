@@ -3,6 +3,11 @@
 
 import unittest
 
+import numpy as np
+
+from spectre.DataStructures import DataVector
+from spectre.DataStructures.Tensor import Frame, tnsr
+from spectre.Domain.CoordinateMaps import Distribution
 from spectre.Domain.Creators import BinaryCompactObject, DomainCreator3D
 from spectre.Domain.Creators.TimeDependentOptions import (
     BinaryCompactObjectTimeDependentOptions,
@@ -119,6 +124,61 @@ class TestBinaryCompactObject(unittest.TestCase):
         self.assertEqual(len(harmonic.block_names()), 35)
         self.assertEqual(harmonic.block_names()[-1], "OuterShell0")
         self.assertEqual(harmonic.block_names()[:34], wedges.block_names()[:34])
+
+    def test_envelope_layers(self):
+        def create(radii, distribution=Distribution.Logarithmic):
+            return BinaryCompactObject(
+                inner_radius_a=0.5,
+                outer_radius_a=2.0,
+                x_coord_a=5.0,
+                excise_a=True,
+                use_logarithmic_map_a=True,
+                inner_radius_b=0.5,
+                outer_radius_b=2.0,
+                x_coord_b=-5.0,
+                excise_b=True,
+                use_logarithmic_map_b=True,
+                center_of_mass_offset=[0.0, 0.0],
+                envelope_radius=radii,
+                outer_radius=600.0,
+                cube_scale=1.2,
+                initial_refinement=0,
+                initial_number_of_grid_points=3,
+                use_equiangular_map=False,
+                opening_angle_in_degrees=120.0,
+                time_dependent_options=None,
+                radial_distribution_envelope=distribution,
+            )
+
+        def mapped_point(block, zeta):
+            point = tnsr.I[DataVector, 3, Frame.BlockLogical](
+                [DataVector([0.3]), DataVector([-0.4]), DataVector([zeta])]
+            )
+            return np.asarray(block.stationary_map(point))[:, 0]
+
+        scalar = create(50.0)
+        single = create([50.0])
+        self.assertEqual(single.block_names(), scalar.block_names())
+        expected_groups = scalar.block_groups()
+        expected_groups["EnvelopBlock0"] = expected_groups["Envelope"]
+        self.assertEqual(single.block_groups(), expected_groups)
+        np.testing.assert_array_equal(
+            mapped_point(scalar.create_domain().blocks[24], 0.0),
+            mapped_point(single.create_domain().blocks[24], 0.0),
+        )
+
+        layered = create(
+            [30.0, 50.0], [Distribution.Projective, Distribution.Inverse]
+        )
+        self.assertEqual(len(layered.block_groups()["EnvelopBlock1"]), 10)
+        blocks = layered.create_domain().blocks
+        frustum_edge = mapped_point(blocks[24], 1.0)
+        np.testing.assert_allclose(np.linalg.norm(frustum_edge), 30.0)
+        np.testing.assert_allclose(mapped_point(blocks[34], -1.0), frustum_edge)
+        # Inverse radial spacing puts the midpoint at the harmonic mean.
+        np.testing.assert_allclose(
+            np.linalg.norm(mapped_point(blocks[34], 0.0)), 37.5
+        )
 
 
 if __name__ == "__main__":

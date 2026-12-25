@@ -18,8 +18,8 @@ namespace py = pybind11;
 
 namespace domain::creators::py_bindings {
 void bind_binary_compact_object(py::module& m) {
-  py::class_<domain::creators::BinaryCompactObject<false>, DomainCreator<3>>(
-      m, "BinaryCompactObject")
+  using Creator = domain::creators::BinaryCompactObject<false>;
+  py::class_<Creator, DomainCreator<3>>(m, "BinaryCompactObject")
       .def(py::init(
                [](const double inner_radius_object_a,
                   const double outer_radius_object_a, const double x_coord_a,
@@ -28,22 +28,25 @@ void bind_binary_compact_object(py::module& m) {
                   const double outer_radius_object_b, const double x_coord_b,
                   const bool excise_b, const bool use_logarithmic_map_b,
                   const std::array<double, 2> center_of_mass_offset,
-                  const double envelope_radius, const double outer_radius,
-                  const double cube_scale, const size_t initial_refinement,
+                  const Creator::EnvelopeRadius::type& envelope_radius,
+                  const double outer_radius, const double cube_scale,
+                  const size_t initial_refinement,
                   const size_t initial_num_points,
                   const bool use_equiangular_map,
                   const std::vector<double>& radial_partitioning_outer_shell,
                   const double opening_angle_in_degrees,
                   std::optional<bco::TimeDependentMapOptions<false>>
                       time_dependent_options,
-                  const bool spherical_harmonics_in_wavezone) {
-                 return domain::creators::BinaryCompactObject<false>{
-                     domain::creators::BinaryCompactObject<false>::Object{
-                         inner_radius_object_a, outer_radius_object_a,
-                         x_coord_a, excise_a, use_logarithmic_map_a},
-                     domain::creators::BinaryCompactObject<false>::Object{
-                         inner_radius_object_b, outer_radius_object_b,
-                         x_coord_b, excise_b, use_logarithmic_map_b},
+                  const bool spherical_harmonics_in_wavezone,
+                  const Creator::RadialDistributionEnvelope::type&
+                      radial_distribution_envelope) {
+                 return Creator{
+                     Creator::Object{inner_radius_object_a,
+                                     outer_radius_object_a, x_coord_a, excise_a,
+                                     use_logarithmic_map_a},
+                     Creator::Object{inner_radius_object_b,
+                                     outer_radius_object_b, x_coord_b, excise_b,
+                                     use_logarithmic_map_b},
                      center_of_mass_offset,
                      envelope_radius,
                      outer_radius,
@@ -51,7 +54,7 @@ void bind_binary_compact_object(py::module& m) {
                      initial_refinement,
                      initial_num_points,
                      use_equiangular_map,
-                     domain::CoordinateMaps::Distribution::Logarithmic,
+                     radial_distribution_envelope,
                      radial_partitioning_outer_shell,
                      domain::CoordinateMaps::Distribution::Linear,
                      opening_angle_in_degrees,
@@ -70,7 +73,9 @@ void bind_binary_compact_object(py::module& m) {
            py::arg("radial_partitioning_outer_shell") = std::vector<double>{},
            py::arg("opening_angle_in_degrees") = 120,
            py::arg("time_dependent_options"),
-           // Last, so that existing positional calls keep their meaning.
-           py::arg("spherical_harmonics_in_wavezone") = false);
+           // Append new options to preserve existing positional calls.
+           py::arg("spherical_harmonics_in_wavezone") = false,
+           py::arg("radial_distribution_envelope") =
+               domain::CoordinateMaps::Distribution::Logarithmic);
 }
 }  // namespace domain::creators::py_bindings

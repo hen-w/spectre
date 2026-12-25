@@ -105,7 +105,8 @@ create_grid_anchors(const std::array<double, 3>& center_a,
  * - **Object A/B cube**: The 6 blocks that surround each object with a cube.
  *   Around each compact object, this layer transitions from a sphere to a cube.
  * - **Envelope**: The 10 blocks that transition from the two inner cubes to a
- *   sphere centered at the origin.
+ *   sphere centered at the origin. Optionally, further layers of 10 spherical
+ *   Wedges each extend the envelope to larger spheres (see below).
  * - **Outer shell**: The 10 blocks that form an outer shell centered at the
  *   origin, consisting of 2 endcap Wedges on the +x and -x axes, and 8 half
  *   Wedges along the yz plane. This layer is spherical, so a logarithmic map
@@ -158,6 +159,20 @@ create_grid_anchors(const std::array<double, 3>& center_a,
  * angular h-refinement level in the angular directions, and you can only choose
  * the \f$\ell\f$ of the shells since having an \f$m_{\max}\f$ below the maximum
  * allowed from the \f$\ell\f$ can drive simulations unstable.
+ *
+ * \par Envelope layers:
+ * `Envelope.Radius` can be a single radius or a list of the outer radii
+ * \f$R_0 < \cdots < R_{L-1}\f$ of \f$L\f$ envelope layers. The first layer
+ * consists of the 10 bulged Frustums with outer radius \f$R_0\f$ and each
+ * further layer consists of 10 spherical Wedges between the preceding radius
+ * and its own outer radius. The outer shell starts at \f$R_{L-1}\f$.
+ * `Envelope.RadialDistribution` is either a single distribution for all layers
+ * or a list with one distribution per layer. With the list syntax the blocks
+ * of the first layer keep their names (e.g. `EnvelopeUpperZLeft`) and form the
+ * group `EnvelopBlock0`, the blocks of layer \f$n > 0\f$ are named e.g.
+ * `EnvelopBlock1UpperZLeft` and form the group `EnvelopBlock<n>`, and the
+ * group `Envelope` contains the blocks of all layers. The single-radius syntax
+ * creates only the group `Envelope`.
  *
  * The `UseWorldtube` template parameter is set to false by default. When set to
  * true, some of the functions of time will be `IntegratedFunctionOfTime` used
@@ -369,9 +384,12 @@ class BinaryCompactObject : public DomainCreator<3> {
   struct EnvelopeRadius {
     using group = Envelope;
     static std::string name() { return "Radius"; }
-    using type = double;
+    using type = std::variant<double, std::vector<double>>;
     static constexpr Options::String help = {
-        "Radius of the sphere enveloping the two objects."};
+        "Radius of the sphere enveloping the two objects, or a list of the "
+        "outer radii of the envelope layers in ascending order. The first "
+        "layer consists of bulged frustums and each further layer of spherical "
+        "wedges. The outer shell starts at the last radius."};
   };
 
   struct OuterShell {
@@ -478,10 +496,14 @@ class BinaryCompactObject : public DomainCreator<3> {
   struct RadialDistributionEnvelope {
     using group = Envelope;
     static std::string name() { return "RadialDistribution"; }
-    using type = CoordinateMaps::Distribution;
+    using type = std::variant<CoordinateMaps::Distribution,
+                              std::vector<CoordinateMaps::Distribution>>;
     static constexpr Options::String help = {
-        "The distribution of radial grid points in the envelope, the layer "
-        "made of ten bulged Frustums."};
+        "The distribution of radial grid points in the envelope layers. "
+        "Specify a single distribution for all layers or one per layer. The "
+        "first layer (bulged frustums) supports Linear, Logarithmic and "
+        "Projective, further layers (spherical wedges) support Linear, "
+        "Logarithmic and Inverse."};
   };
 
   template <typename BoundaryConditionsBase>
@@ -543,13 +565,15 @@ class BinaryCompactObject : public DomainCreator<3> {
 
   BinaryCompactObject(
       typename ObjectA::type object_A, typename ObjectB::type object_B,
-      std::array<double, 2> center_of_mass_offset, double envelope_radius,
-      double outer_radius, double cube_scale,
+      std::array<double, 2> center_of_mass_offset,
+      const typename EnvelopeRadius::type& envelope_radius, double outer_radius,
+      double cube_scale,
       const typename InitialRefinement::type& initial_refinement,
       const typename InitialGridPoints::type& initial_number_of_grid_points,
       bool use_equiangular_map = true,
-      CoordinateMaps::Distribution radial_distribution_envelope =
-          CoordinateMaps::Distribution::Projective,
+      const typename RadialDistributionEnvelope::type&
+          radial_distribution_envelope =
+              CoordinateMaps::Distribution::Projective,
       const std::vector<double>& radial_partitioning_outer_shell = {},
       const typename RadialDistributionOuterShell::type&
           radial_distribution_outer_shell =
@@ -604,7 +628,9 @@ class BinaryCompactObject : public DomainCreator<3> {
   typename ObjectA::type object_A_{};
   typename ObjectB::type object_B_{};
   std::array<double, 2> center_of_mass_offset_{};
-  double envelope_radius_ = std::numeric_limits<double>::signaling_NaN();
+  // Outer radii of the envelope layers. The last one is the inner radius of
+  // the outer shell.
+  std::vector<double> envelope_radii_;
   double outer_radius_ = std::numeric_limits<double>::signaling_NaN();
   std::vector<std::array<size_t, 3>> initial_refinement_;
   // For most blocks this stores the number of grid points in each logical
@@ -616,8 +642,8 @@ class BinaryCompactObject : public DomainCreator<3> {
   // `initial_extents()`.
   std::vector<std::array<size_t, 3>> initial_number_of_grid_points_;
   bool use_equiangular_map_ = true;
-  CoordinateMaps::Distribution radial_distribution_envelope_ =
-      CoordinateMaps::Distribution::Projective;
+  // One radial distribution per envelope layer
+  std::vector<CoordinateMaps::Distribution> radial_distribution_envelope_;
   std::vector<double> radial_partitioning_outer_shell_;
   std::vector<CoordinateMaps::Distribution> radial_distribution_outer_shell_ = {
       CoordinateMaps::Distribution::Linear};
@@ -625,7 +651,6 @@ class BinaryCompactObject : public DomainCreator<3> {
   double length_inner_cube_{};
   double length_outer_cube_{};
   size_t number_of_outer_shells_{};
-  size_t number_of_blocks_{};
   size_t first_outer_shell_block_{};
   std::unique_ptr<domain::BoundaryConditions::BoundaryCondition>
       outer_boundary_condition_;
